@@ -18435,6 +18435,8 @@ def _symbol_reputation_active_cooldown(symbol: str) -> Optional[Dict[str, Any]]:
 
 
 def _symbol_reputation_set_cooldown(symbol: str, score: float, reason: str) -> None:
+    # Expiry allows reassessment. The same weak evidence still blocks entry
+    # through the score gate, but does not start a new timer.
     if not SQLITE_ENABLED:
         return
     try:
@@ -18449,6 +18451,9 @@ def _symbol_reputation_set_cooldown(symbol: str, score: float, reason: str) -> N
             ON CONFLICT(symbol) DO UPDATE SET
               started_at=excluded.started_at,expires_at=excluded.expires_at,
               score=excluded.score,reason=excluded.reason,active=1,updated_at=excluded.updated_at
+            WHERE symbol_reputation_cooldowns.active=0
+              AND (symbol_reputation_cooldowns.score != excluded.score
+                   OR symbol_reputation_cooldowns.reason != excluded.reason)
         """, (symbol.upper(), now.isoformat(), expires.isoformat(), float(score), reason, now.isoformat()))
         conn.commit()
         conn.close()
