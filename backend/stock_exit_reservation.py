@@ -17,6 +17,21 @@ def init_exit_schema(conn):
                     ON stock_exit_intents(symbol) WHERE terminal_status IS NULL""")
     conn.execute("""CREATE TABLE IF NOT EXISTS stock_emergency_latch (
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1), activated TEXT NOT NULL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS stock_trial_pause (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1))""")
+
+
+def stock_trial_paused(connect):
+    with closing(connect()) as conn:
+        return conn.execute("SELECT 1 FROM stock_trial_pause WHERE singleton=1").fetchone() is not None
+
+
+def set_stock_trial_paused(connect, paused):
+    with closing(connect()) as conn, conn:
+        if paused:
+            conn.execute("INSERT OR IGNORE INTO stock_trial_pause VALUES (1)")
+        else:
+            conn.execute("DELETE FROM stock_trial_pause WHERE singleton=1")
 
 
 def emergency_latched(connect):
