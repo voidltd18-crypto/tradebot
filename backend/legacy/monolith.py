@@ -22,11 +22,12 @@ from fastapi import FastAPI, Request, HTTPException, Body
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.config import CRYPTO_ENABLED
-from backend.read_only_broker import ReadOnlyTradingClient
+from backend.read_only_broker import ReadOnlyTradingClient, StockTrialTradingClient
 from backend.stock_buy_risk import ROUND_TRIP_COST_ALLOWANCE, cap_stock_buy_notional
 from backend.stock_broker_state import STOCK_QUOTE_MAX_AGE_SECONDS
 from backend.stock_sell_preview import stock_sell_preview
 from backend.stock_exit_reservation import emergency_latched, latch_emergency, recover_exits, reserve_exit
+from backend.stock_exit_reservation import set_stock_trial_paused, stock_trial_paused
 from backend.stock_ownership import (
     init_stock_ownership, reserve_stock_purchase, verified_stock_holding, verified_stock_quantity,
 )
@@ -552,7 +553,13 @@ LOCKED_UNIVERSE_FALLBACK_POOL = [
 # =========================
 # CLIENTS
 # =========================
-trading_client = ReadOnlyTradingClient(API_KEY, API_SECRET, paper=PAPER)
+LIVE_STOCK_TRIAL = (
+    os.getenv("TRADEBOT_LIVE_STOCK_TRIAL", "").strip().lower() == "true"
+    and not PAPER
+    and not CRYPTO_ENABLED
+)
+broker_client_type = StockTrialTradingClient if LIVE_STOCK_TRIAL else ReadOnlyTradingClient
+trading_client = broker_client_type(API_KEY, API_SECRET, paper=PAPER)
 data_client = StockHistoricalDataClient(API_KEY, API_SECRET)
 
 
@@ -9504,7 +9511,7 @@ def v2_status():
     return {
         "ok": True, "enabled": TRADEBOT_V2_ENABLED, "paper": PAPER,
         "liveBuyingEnabled": False,
-        "orderExecutionEnabled": False,
+        "orderExecutionEnabled": LIVE_STOCK_TRIAL and bot_enabled and not emergency_stop,
         "mode": "read-only",
         "features": {
             "decisionExplanation": True, "shadowVsOriginal": True,
@@ -10775,7 +10782,7 @@ def get_status():
     payload.pop("stockMemory", None)
     payload["statusPayloadMode"] = "compact-live-cache"
     payload["cryptoMonitoringEnabled"] = CRYPTO_ENABLED
-    payload["orderExecutionEnabled"] = False
+    payload["orderExecutionEnabled"] = LIVE_STOCK_TRIAL and bot_enabled and not emergency_stop
     payload["approvedStockSymbols"] = sorted(TECH_GIANT_STOCK_ALLOWED)
     payload["fullHistoryAvailableFrom"] = "/reports"
     payload["statusCacheReady"] = isinstance(payload.get("account"), dict)
@@ -10806,6 +10813,8 @@ def pause_bot(request: Request):
     verify_api_key(request)
     global bot_enabled
     bot_enabled = False
+    if LIVE_STOCK_TRIAL:
+        set_stock_trial_paused(db_connect, True)
     update_status(BOT_NAME, latest_scans)
     return {"ok": True, "message": "Bot paused"}
 
@@ -10824,7 +10833,15 @@ def stop_execution(request: Request):
 @app.post("/resume")
 def resume_bot(request: Request):
     verify_api_key(request)
-    raise HTTPException(403, "TradeBot is read-only. Orders are disabled.")
+    global bot_enabled
+    if not LIVE_STOCK_TRIAL:
+        raise HTTPException(403, "TradeBot is read-only. Orders are disabled.")
+    if emergency_stop or emergency_latched(db_connect):
+        raise HTTPException(409, "Emergency stop is latched.")
+    set_stock_trial_paused(db_connect, False)
+    bot_enabled = True
+    update_status(BOT_NAME, latest_scans)
+    return {"ok": True, "message": "Automated stock trial resumed."}
 
 
 @app.post("/manual-override/on")
@@ -11791,7 +11808,7 @@ def run_bot_loop():
 
                 if bot_enabled and not emergency_stop:
                     manage_money_mode_positions()
-                    if PROFIT_MODE_ENABLED and ROTATION_MODE_ENABLED:
+                    if PROFIT_MODE_ENABLED and ROTATION_MODE_ENABLED and not LIVE_STOCK_TRIAL:
                         rr = maybe_rotate_weakest_into_best(scans)
                         if rr:
                             print(rr)
@@ -11821,8 +11838,9 @@ def startup_event():
     # Initialise the shared SQLite schema synchronously before any worker threads start.
     # This removes the startup race where multiple workers all tried to create tables.
     init_db()
-    global emergency_stop
+    global emergency_stop, bot_enabled
     emergency_stop = emergency_latched(db_connect)
+    bot_enabled = LIVE_STOCK_TRIAL and not emergency_stop and not stock_trial_paused(db_connect)
     # V17.0.11: restore persisted daily SELL locks synchronously before the live
     # bot thread starts. This closes the restart/redeploy eligibility window.
     try:
