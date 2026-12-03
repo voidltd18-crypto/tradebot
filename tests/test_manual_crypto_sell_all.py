@@ -1,5 +1,6 @@
 """Manual Sell All must use broker-native 100% crypto liquidation (no quantity truncation)."""
 import ast
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,7 +24,11 @@ def make_harness(*, crypto=True, fail=False):
             return SimpleNamespace(id="order-crypto", status="accepted", qty="0.00003041")
         def submit_order(self, order):
             calls.append(("submit_qty", order.qty))
+            calls.append(("order", order))
+            calls.append(("order", order))
             return SimpleNamespace(id="order-stock", status="accepted")
+        def get_asset(self, symbol):
+            return SimpleNamespace(asset_class="crypto" if crypto else "us_equity")
     ns = {
         "trading_client": Broker(),
         "_manual_sell_is_crypto": lambda sym: crypto,
@@ -74,11 +79,42 @@ def test_stock_manual_sell_retains_existing_quantity_order_path():
     assert qty == 1.234567
 
 
-def test_auto_crypto_sell_still_uses_prior_quantity_path():
-    sell, calls, _ = make_harness()
-    sell("BTCUSD", 0.0116709, reason="AUTO SELL")
-    qty = next(v for k, v in calls if k == "submit_qty")
-    assert qty == 0.01167
+def automated_sell_harness(*, bid, crypto=False, owned=Decimal("0.011670901")):
+    sell, calls, ns = make_harness(crypto=crypto)
+    ns.update(
+        Decimal=Decimal, ROUND_CEILING=ROUND_CEILING, ROUND_DOWN=ROUND_DOWN,
+        ROUND_TRIP_COST_ALLOWANCE=Decimal("0.003"),
+        ReadOnlyTradingClient=type("ReadOnlyTradingClient", (), {}),
+        bot_enabled=True, emergency_stop=False, db_connect=None,
+        verified_stock_quantity=lambda *args: owned,
+        stock_account=lambda *args: None,
+        has_open_order=lambda symbol: False,
+        sellable_stock_quantity=lambda *args: owned,
+        stock_position=lambda *args: SimpleNamespace(qty=str(owned), avg_entry_price="100.01"),
+        get_quote=lambda *args, **kwargs: {"bid": bid},
+        BrokerStateUnverified=ValueError,
+        reserve_exit=lambda *args: calls.append(("reserved", args)) or "exit-id",
+        emergency_latched=lambda *args: False,
+        LimitOrderRequest=lambda **kwargs: SimpleNamespace(**kwargs),
+    )
+    return sell, calls
+
+
+def test_automated_stock_sell_uses_broker_basis_for_day_limit_order():
+    sell, calls = automated_sell_harness(bid=102.32)
+    sell("MSFT", 0.011670901, entry=1, reason="AUTO SELL")
+    order = next(value for kind, value in calls if kind == "order")
+    assert order.limit_price == 102.32
+    assert order.qty == 0.011670901
+    assert order.client_order_id == "exit-id"
+    assert order.time_in_force == "day"
+
+
+def test_automated_sells_hold_below_floor_and_require_stock_ownership():
+    for options in ({"bid": 102.31}, {"bid": 105, "owned": None}, {"bid": 105, "crypto": True}):
+        sell, calls = automated_sell_harness(**options)
+        assert not sell("MSFT", 0.011670901, entry=1, reason="FAST EXIT STOP LOSS")["ok"]
+        assert not calls
 
 
 def test_small_crypto_residual_may_pass_manual_close_gate():
