@@ -15,11 +15,12 @@ export function PortfolioPage({ authToken }: { authToken: string }) {
       const json = await readJson(response);
       if (!response.ok) throw new Error(json?.detail || json?.message || `HTTP ${response.status}`);
       setPlan(json || {});
-    } catch (e:any) { setError(e?.message || "Portfolio plan unavailable"); }
+    } catch (e:any) { setPlan({}); setError(e?.message || "Portfolio plan unavailable"); }
     finally { setLoading(false); }
   }, [authToken]);
   useEffect(() => { load(); const id = window.setInterval(load, 30000); return () => window.clearInterval(id); }, [load]);
   const rows = Array.isArray(plan?.allocations) ? plan.allocations : [];
+  const rejected = Array.isArray(plan?.entryGateAudit?.decisions) ? plan.entryGateAudit.decisions : [];
   return <main className="grid two">
     <Card title="AI Portfolio Brain" wide>
       <div className="actions"><button onClick={load} disabled={loading}>{loading ? "Loading..." : "Refresh Plan"}</button></div>
@@ -44,6 +45,17 @@ export function PortfolioPage({ authToken }: { authToken: string }) {
           {row.quoteTimestamp && <> · Quote {new Date(row.quoteTimestamp).toLocaleTimeString("en-GB", { timeZone: "Europe/London" })} UK</>}
         </div>}
       </td></tr>)}{!rows.length && <tr><td colSpan={8}>No active portfolio plan yet.</td></tr>}</tbody></table></div>
+      {!rows.length && rejected.length > 0 && (
+        <details>
+          <summary>Why stocks were blocked ({rejected.length})</summary>
+          <ul>{rejected.map((row: AnyObj) => <li key={row.symbol}>
+            <b>{row.symbol}</b> · {row.reason}
+            {row.confidence != null && <> · Confidence {pct(Number(row.confidence) * 100)}</>}
+            {row.momentum != null && <> · Momentum {pct(Number(row.momentum) * 100)}</>}
+            {row.spread != null && <> · Spread {pct(Number(row.spread) * 100)}</>}
+          </li>)}</ul>
+        </details>
+      )}
     </Card>
   </main>;
 }

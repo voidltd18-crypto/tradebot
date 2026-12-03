@@ -107,13 +107,16 @@ def sellable_stock_quantity(broker, symbol):
         return available
     return _read("sellable quantity", quantity)
 
+STOCK_QUOTE_MAX_AGE_SECONDS = 300
+
+
 def require_fresh_stock_quote(quote, now=None):
     def check():
         timestamp = quote.timestamp
         if timestamp is None or timestamp.utcoffset() is None:
             raise ValueError("missing quote timestamp")
         age = ((now or datetime.now(timezone.utc)) - timestamp).total_seconds()
-        if not 0 <= age <= 300:
+        if not 0 <= age <= STOCK_QUOTE_MAX_AGE_SECONDS:
             raise BrokerStateUnverified("Broker state unverified: stale stock quote")
         bid, ask = _number(quote.bid_price), _number(quote.ask_price)
         if not 0 < bid <= ask:

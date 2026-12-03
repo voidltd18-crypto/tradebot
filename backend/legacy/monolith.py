@@ -24,6 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.config import CRYPTO_ENABLED
 from backend.read_only_broker import ReadOnlyTradingClient
 from backend.stock_buy_risk import ROUND_TRIP_COST_ALLOWANCE, cap_stock_buy_notional
+from backend.stock_broker_state import STOCK_QUOTE_MAX_AGE_SECONDS
 from backend.stock_sell_preview import stock_sell_preview
 from backend.stock_exit_reservation import emergency_latched, latch_emergency, recover_exits, reserve_exit
 from backend.stock_ownership import (
@@ -4622,6 +4623,9 @@ def pick_money_mode_stocks(
                 "reason": reason,
                 "confidence": scan.get("confidence"),
                 "quality": scan.get("quality_score"),
+                "momentum": scan.get("short_momentum"),
+                "spread": scan.get("spread"),
+                "quoteTimestamp": scan.get("quoteTimestamp"),
             }
         if persist_decisions:
             record_v2_setup_decision(scan, decision, stage, reason, profile)
@@ -5984,6 +5988,24 @@ def build_v16_portfolio_plan(picks: List[Dict[str, Any]], manual: bool = False, 
     return {"plan": plan, "internalAllocations": allocations}
 
 
+def portfolio_quote_is_current(timestamp):
+    try:
+        parsed = datetime.fromisoformat(timestamp)
+        if parsed.utcoffset() is None:
+            return False
+        return 0 <= (datetime.now(UTC) - parsed).total_seconds() <= STOCK_QUOTE_MAX_AGE_SECONDS
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _portfolio_without_current_allocations(payload, status):
+    return {
+        **payload, "status": status, "actionableCount": 0,
+        "deployableUsd": 0, "deployableGbp": 0, "allocations": [],
+        "explanation": "Waiting for a current stock scan before showing a planned allocation.",
+    }
+
+
 @app.get("/v16/portfolio/status")
 def api_v16_portfolio_status(request: Request):
     verify_api_key(request)
@@ -6027,7 +6049,13 @@ def api_v16_portfolio_status(request: Request):
             payload["plannerAlignmentVersion"] = "V17.0.15-COLD-START"
         except Exception as exc:
             print(f"V17.0.15 PORTFOLIO STATUS REFRESH ERROR: {exc}")
-            payload["refreshError"] = str(exc)
+            payload["refreshError"] = "Latest portfolio evaluation could not be verified."
+            payload = _portfolio_without_current_allocations(payload, "PREVIEW_UNAVAILABLE")
+
+    if payload.get("allocations") and any(
+        not portfolio_quote_is_current(row.get("quoteTimestamp")) for row in payload["allocations"]
+    ):
+        payload = _portfolio_without_current_allocations(payload, "STALE_PREVIEW")
 
     payload.setdefault("enabled", AI_PORTFOLIO_MANAGER_ENABLED)
     payload.setdefault("version", AI_PORTFOLIO_MANAGER_VERSION)
