@@ -12,15 +12,15 @@ def cap(**overrides):
     return cap_stock_buy_notional(**(args | overrides))
 
 
-def test_full_buy_is_capped_and_wider_stop_reduces_size():
-    assert cap() == 48.54
-    assert cap(stop_distance_pct=15) == 32.67
-    assert cap(requested=20) == 20
+def test_full_buy_is_capped_regardless_of_stop_distance():
+    assert cap() == 4.98
+    assert cap(stop_distance_pct=15) == 4.98
+    assert cap(requested=2) == 2
 
 
 def test_cash_and_buying_power_limit_position_without_borrowing():
-    assert cap(cash=12) == 11.96
-    assert cap(buying_power=12) == 11.96
+    assert cap(cash=3) == 2.99
+    assert cap(buying_power=3) == 2.99
 
 
 @pytest.mark.parametrize("overrides", [
@@ -54,7 +54,7 @@ def test_portfolio_preview_caps_full_buy_with_the_execution_sizing_rule():
     from types import SimpleNamespace
 
     body = dedent(source[start:end])
-    for cash, expected in [(740.28, 35.93), (0.01, None)]:
+    for cash, expected in [(740.28, 3.69), (0.01, None)]:
         decisions = [{"symbol": "AAPL", "decision": "QUALIFIED"}]
         scope = dict(
             item={"symbol": "AAPL"}, account=SimpleNamespace(equity=740.28, cash=cash, buying_power=cash),

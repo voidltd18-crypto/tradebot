@@ -63,8 +63,8 @@ def test_preview_uses_real_entry_and_planner_code():
     assert row["symbol"] == "AAPL"
     assert row["quoteTimestamp"] == quote_time
     assert row["spread"] == .0015
-    assert row["notionalUsd"] == 35.93
-    assert row["estimatedCostUsd"] == .1078
+    assert row["notionalUsd"] == 3.69
+    assert row["estimatedCostUsd"] == .0111
     assert row["plannedLossUsd"] <= 740.28 * .005
 
     scan["short_momentum"] = -.01

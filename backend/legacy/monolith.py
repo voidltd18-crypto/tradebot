@@ -13,7 +13,7 @@ import re
 import threading
 import random
 from datetime import datetime, UTC, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
 from zoneinfo import ZoneInfo
 from typing import Optional, List, Dict, Any, Tuple
 
@@ -34,7 +34,7 @@ from backend.stock_broker_state import (
     BrokerStateUnverified, fresh_stock_quote, open_stock_orders,
     sellable_stock_quantity, stock_account, stock_position, verify_entry_slot,
 )
-from alpaca.trading.requests import MarketOrderRequest, GetOrdersRequest
+from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest, GetOrdersRequest
 from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockLatestQuoteRequest, StockBarsRequest
@@ -2275,7 +2275,9 @@ def _manual_sell_is_crypto(symbol: str) -> bool:
 
 
 def market_sell_qty(symbol: str, qty: float, entry: float = 0.0, price: float = 0.0, reason="AUTO SELL"):
-    if not str(reason).upper().startswith("MANUAL"):
+    automated = not str(reason).upper().startswith("MANUAL")
+    limit_price = None
+    if automated:
         if isinstance(trading_client, ReadOnlyTradingClient):
             raise RuntimeError("TradeBot is read-only. Broker orders are disabled.")
         if not bot_enabled or emergency_stop:
@@ -2287,7 +2289,17 @@ def market_sell_qty(symbol: str, qty: float, entry: float = 0.0, price: float = 
             stock_account(trading_client)
             if has_open_order(symbol) or Decimal(str(qty)) > sellable_stock_quantity(trading_client, symbol):
                 return {"ok": False, "message": "Automated sell blocked: open order or insufficient sellable quantity"}
-            get_quote(symbol, require_fresh=True)
+            position = stock_position(trading_client, symbol)
+            if position is None or Decimal(str(position.qty)) != owned_quantity:
+                return {"ok": False, "message": "Automated sell blocked: position changed"}
+            basis = Decimal(str(position.avg_entry_price))
+            if not basis.is_finite() or basis <= 0:
+                return {"ok": False, "message": "Automated sell blocked: invalid broker cost basis"}
+            minimum = basis * (Decimal("1.02") + ROUND_TRIP_COST_ALLOWANCE)
+            tick = Decimal("0.01") if minimum >= 1 else Decimal("0.0001")
+            limit_price = minimum.quantize(tick, rounding=ROUND_CEILING)
+            if Decimal(str(get_quote(symbol, require_fresh=True)["bid"])) < limit_price:
+                return {"ok": False, "message": "Automated sell blocked: bid below after-cost profit floor"}
         except BrokerStateUnverified as exc:
             return {"ok": False, "message": str(exc)}
     # Defense in depth: no legacy automated crypto sells, even from a path
@@ -2303,20 +2315,29 @@ def market_sell_qty(symbol: str, qty: float, entry: float = 0.0, price: float = 
     # or silently retry with a smaller available quantity and claim Sell All.
     manual_full_close = str(reason).upper().startswith(("MANUAL", "EMERGENCY"))
     crypto_full_close = manual_full_close and _manual_sell_is_crypto(symbol)
-    rounded_qty = qty if crypto_full_close else floor_qty(qty, 6)
+    if automated:
+        rounded_qty = float(Decimal(str(qty)).quantize(Decimal("0.000000001"), rounding=ROUND_DOWN))
+    else:
+        rounded_qty = qty if crypto_full_close else floor_qty(qty, 6)
     if rounded_qty <= 0:
         return {"ok": False, "message": "Rounded sell quantity is zero"}
 
-    automated = not str(reason).upper().startswith("MANUAL")
     client_id = reserve_exit(db_connect, trading_client, symbol, rounded_qty, reason) if automated else None
     submitted_order = None
 
     def submit(q):
-        order = MarketOrderRequest(symbol=symbol, qty=q, side=OrderSide.SELL, time_in_force=(TimeInForce.GTC if _manual_sell_is_crypto(symbol) else TimeInForce.DAY), **({"client_order_id": client_id} if client_id else {}))
         if automated:
-            get_quote(symbol, require_fresh=True)
-        if automated and (not bot_enabled or emergency_stop or emergency_latched(db_connect)):
-            raise RuntimeError("SELL BLOCKED | trading paused or emergency stop active")
+            if not bot_enabled or emergency_stop or emergency_latched(db_connect):
+                raise RuntimeError("SELL BLOCKED | trading paused or emergency stop active")
+            order = LimitOrderRequest(
+                symbol=symbol, qty=q, side=OrderSide.SELL, time_in_force=TimeInForce.DAY,
+                client_order_id=client_id, limit_price=float(limit_price),
+            )
+        else:
+            order = MarketOrderRequest(
+                symbol=symbol, qty=q, side=OrderSide.SELL,
+                time_in_force=TimeInForce.GTC if _manual_sell_is_crypto(symbol) else TimeInForce.DAY,
+            )
         return trading_client.submit_order(order)
 
     try:
