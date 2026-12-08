@@ -2059,10 +2059,13 @@ def september_qualified_stock_symbols(force=False):
 
 # Hard entry-only allowlist. Never applies to SELL or crypto order handling.
 TECH_GIANT_STOCK_POOL = frozenset(("AAPL", "MSFT", "NVDA", "GOOGL", "AMZN", "META", "AVGO", "ORCL", "AMD", "TSLA"))
-TECH_GIANT_STOCK_ALLOWED = frozenset(
+_configured_stock_entries = frozenset(
     s.strip().upper() for s in os.getenv("STOCK_UNIVERSE", ",".join(sorted(TECH_GIANT_STOCK_POOL))).split(",")
     if s.strip().upper() in TECH_GIANT_STOCK_POOL
 )
+TECH_GIANT_STOCK_ALLOWED = _configured_stock_entries
+if "MSFT" in _configured_stock_entries and os.getenv("TRADEBOT_SWAP_MSFT_FOR_MARA", "true").strip().lower() == "true":
+    TECH_GIANT_STOCK_ALLOWED = (_configured_stock_entries - {"MSFT"}) | {"MARA"}
 
 
 def two_stock_buy_allowed(symbol: str) -> bool:
@@ -5103,7 +5106,8 @@ def manage_money_mode_positions():
             print(f"LEGACY EXIT SKIPPED | symbol={symbol} asset_class={asset_class}")
             continue
 
-        if not MANAGE_OUTSIDE_UNIVERSE_POSITIONS and symbol not in current_universe:
+        if (not MANAGE_OUTSIDE_UNIVERSE_POSITIONS and symbol not in current_universe
+                and not (p.get("sellPreview") or {}).get("verifiedBotQuantity")):
             continue
 
         if has_open_order(symbol):
