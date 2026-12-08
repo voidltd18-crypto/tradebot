@@ -2066,6 +2066,8 @@ _configured_stock_entries = frozenset(
 TECH_GIANT_STOCK_ALLOWED = _configured_stock_entries
 if "MSFT" in _configured_stock_entries and os.getenv("TRADEBOT_SWAP_MSFT_FOR_MARA", "true").strip().lower() == "true":
     TECH_GIANT_STOCK_ALLOWED = (_configured_stock_entries - {"MSFT"}) | {"MARA"}
+if "ORCL" in TECH_GIANT_STOCK_ALLOWED:
+    TECH_GIANT_STOCK_ALLOWED = (TECH_GIANT_STOCK_ALLOWED - {"ORCL"}) | {"SPCX"}
 
 
 def two_stock_buy_allowed(symbol: str) -> bool:
@@ -2179,7 +2181,7 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
         raise ValueError("BUY BLOCKED | stock outside tech-giants-only allowlist")
     if not two_stock_buy_allowed(symbol):
         raise ValueError("BUY BLOCKED | stock outside approved selection universe")
-    if TRADEBOT_TWO_STOCK_MODE and not TRADEBOT_PERFORMANCE_UNIVERSE_MODE:
+    if str(symbol or "").upper().strip() == "SPCX" or (TRADEBOT_TWO_STOCK_MODE and not TRADEBOT_PERFORMANCE_UNIVERSE_MODE):
         from backend.v19_two_stock_asset_preflight import check_from_broker
         broker_asset = check_from_broker(trading_client, symbol)
         if not broker_asset["eligible"]:
