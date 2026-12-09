@@ -83,6 +83,8 @@ export function OverviewPage({ data, banking, message, positions, trades, rate, 
   const vault = banking?.profitVault || data?.banking?.profitVault || {};
   const market = data?.market || {};
   const finalGate = data?.finalGateMonitor || {};
+  const stockTrial = data?.stockTrialProgress;
+  const liveOrdersEnabled = data?.orderExecutionEnabled === true;
   const shadow = data?.shadow || data?.shadowTrading || {};
   const outcomes = Number(data?.ai?.outcomes || data?.learning?.outcomes || data?.outcomes || 0);
   const cycleMonitor = data?.cycleMonitor || {};
@@ -108,8 +110,8 @@ export function OverviewPage({ data, banking, message, positions, trades, rate, 
 
   return <main className="home-command-center">
     <section className="system-banner" aria-label="Trading mode">
-      <b>Stock monitoring · Read-only</b>
-      <span>Automatic buying and selling are disabled. Cryptocurrency trading is temporarily unavailable through Alpaca.</span>
+      <b>{liveOrdersEnabled ? "Stock trial · Live" : "Stock monitoring · Read-only"}</b>
+      <span>{liveOrdersEnabled ? "Automatic stock buying and selling are enabled." : "Automatic buying and selling are disabled."}</span>
     </section>
     {data?.cryptoMonitoringEnabled === true && <SmartRebuyPanel authToken={authToken} />}
     <section className="home-hero-row">
@@ -119,6 +121,18 @@ export function OverviewPage({ data, banking, message, positions, trades, rate, 
         <span><strong>{exportBusy ? "BUILDING FULL BOT REPORT..." : "EXPORT FULL BOT REPORT PDF"}</strong><small>Everything included · V17.9 · V18 · V18.1 · all AI systems</small></span>
       </button>
     </section>
+
+    <Card title="Stock Trial Progress" wide>
+      {stockTrial ? <>
+        <p><strong>{stockTrial.completed} of {stockTrial.target}</strong> completed automatic trades</p>
+        <Meter label="Trial progress" value={100 * stockTrial.completed / stockTrial.target} />
+        <p className="muted">{stockTrial.completed >= stockTrial.target
+          ? "Trial target reached"
+          : stockTrial.completed >= stockTrial.reviewAt
+            ? "Early review reached"
+            : `Early review at ${stockTrial.reviewAt} trades`}</p>
+      </> : <p className="muted">Trade count unavailable</p>}
+    </Card>
 
     <Card title="Quick Actions" wide className="quick-actions-card">
       <div className="command-actions">

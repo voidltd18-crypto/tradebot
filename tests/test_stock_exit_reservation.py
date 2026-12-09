@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from backend.stock_exit_reservation import emergency_latched, latch_emergency, recover_exits, reserve_exit
+from backend.stock_exit_reservation import stock_trial_progress
 from backend.stock_ownership import init_stock_ownership, reserve_stock_purchase, verified_stock_quantity
 
 
@@ -43,6 +44,27 @@ def filled_buy(p):
 
 def register(*args):
     return True
+
+
+def test_trial_progress_counts_only_reconciled_full_automatic_exits(portfolio):
+    with portfolio.connect() as conn:
+        conn.executemany(
+            """INSERT INTO stock_exit_intents
+               (client_id, symbol, buy_id, account_id, starting_qty, qty, reason,
+                created, broker_id, filled, terminal_status)
+               VALUES (?, 'MARA', ?, 'account', '1', '1', 'PROFIT',
+                       ?, ?, ?, ?)""",
+            [
+                ("pretrial", "old", "2026-12-02T15:00:00+00:00", "old", "1", "filled"),
+                ("part", "first", "2026-12-09T14:31:00+00:00", "part", "0.25", "canceled"),
+                ("pending", "first", "2026-12-09T14:32:00+00:00", None, None, None),
+                ("closed", "second", "2026-12-09T14:33:00+00:00", "closed", "1.0", "filled"),
+                ("duplicate", "second", "2026-12-09T14:33:00+00:00", "duplicate", "1", "filled"),
+            ],
+        )
+        conn.execute("INSERT INTO pending_sell_orders VALUES ('manual', 'PROCESSED', '1')")
+
+    assert stock_trial_progress(portfolio.connect) == {"completed": 1, "reviewAt": 10, "target": 20}
 
 
 def test_competing_workers_share_one_slot(portfolio):

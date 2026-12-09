@@ -27,7 +27,7 @@ from backend.stock_buy_risk import ROUND_TRIP_COST_ALLOWANCE, cap_stock_buy_noti
 from backend.stock_broker_state import STOCK_QUOTE_MAX_AGE_SECONDS
 from backend.stock_sell_preview import stock_sell_preview
 from backend.stock_exit_reservation import emergency_latched, latch_emergency, recover_exits, reserve_exit
-from backend.stock_exit_reservation import set_stock_trial_paused, stock_trial_paused
+from backend.stock_exit_reservation import set_stock_trial_paused, stock_trial_paused, stock_trial_progress
 from backend.stock_ownership import (
     init_stock_ownership, reserve_stock_purchase, verified_stock_holding, verified_stock_quantity,
 )
@@ -9119,6 +9119,11 @@ def update_status(bot_name, scans):
     # empty for the entire build, so /status could fall into a second live
     # broker refresh and hang the dashboard for 15-30 seconds.
     payload = build_status_payload(bot_name, scans)
+    try:
+        payload["stockTrialProgress"] = stock_trial_progress(db_connect)
+    except Exception as exc:
+        print(f"STOCK TRIAL TRACKER UNAVAILABLE | {type(exc).__name__}", flush=True)
+        payload["stockTrialProgress"] = None
     with _STATUS_LOCK:
         latest_status.clear()
         latest_status.update(payload)
