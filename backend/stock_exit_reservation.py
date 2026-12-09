@@ -6,6 +6,26 @@ from uuid import uuid4
 
 from backend.stock_broker_state import open_stock_orders
 
+STOCK_TRIAL_STARTED_AT = "2026-12-03T17:34:57+00:00"
+
+
+def stock_trial_progress(connect):
+    """Count each trial buy once, after a reconciled automated exit closes it."""
+    with closing(connect()) as conn:
+        exits = conn.execute(
+            """SELECT account_id, buy_id, starting_qty, filled
+               FROM stock_exit_intents
+               WHERE created >= ? AND broker_id IS NOT NULL
+                 AND terminal_status IN ('filled', 'canceled', 'expired')""",
+            (STOCK_TRIAL_STARTED_AT,),
+        ).fetchall()
+    completed = {
+        (account_id, buy_id)
+        for account_id, buy_id, starting_qty, filled in exits
+        if filled is not None and Decimal(filled) == Decimal(starting_qty) > 0
+    }
+    return {"completed": len(completed), "reviewAt": 10, "target": 20}
+
 
 def init_exit_schema(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS stock_exit_intents (
