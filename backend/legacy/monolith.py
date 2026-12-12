@@ -971,10 +971,6 @@ def today_symbol_buy_count(symbol: str) -> int:
     return max(history_count, live_count, _today_symbol_buy_count_from_db(sym))
 
 
-def daily_symbol_entry_limit(symbol: str) -> int:
-    return 1
-
-
 def mara_second_entry_eligible() -> bool:
     return False  # Legacy second-entry feature disabled.
 
@@ -1576,12 +1572,6 @@ def add_trade_history_event(event: Dict[str, Any]):
         del trade_history[:-2000]
     save_trade_history()
     save_trade_to_db(item, source="bot")
-
-
-def stock_memory_payload():
-    items = [{"symbol": s, **m} for s, m in stock_memory.items()]
-    items.sort(key=lambda x: (-x.get("winRate", 0), -x.get("trades", 0)))
-    return items
 
 
 # =========================
@@ -2443,21 +2433,6 @@ def close_position(position, reason="MANUAL SELL"):
     if isinstance(outcome, dict) and not outcome.get("ok"):
         return outcome
     return {"ok": True, "message": f"{reason} submitted for {symbol}. {symbol} locked until tomorrow.", "symbol": symbol}
-
-
-def close_position_by_symbol(symbol: str, reason="MANUAL SYMBOL SELL"):
-    for p in get_all_positions():
-        if p["symbol"] == symbol:
-            return close_position(p, reason=reason)
-    return {"ok": False, "message": f"No open position found for {symbol}"}
-
-
-def close_worst_or_largest_position(reason="MANUAL SELL"):
-    positions = get_all_positions()
-    if not positions:
-        return {"ok": False, "message": "No open position to sell"}
-    positions.sort(key=lambda p: (p["pnlPct"], -abs(p["marketValue"])))
-    return close_position(positions[0], reason=reason)
 
 
 def close_all_positions(reason="EMERGENCY SELL"):
@@ -4175,56 +4150,6 @@ def v6_repair_outcome_times(horizon_hours: int = V6_DEFAULT_HORIZON_HOURS, limit
         try: conn.close()
         except Exception: pass
         return {"ok":False,"version":"V6.4","error":str(e),"repaired":repaired,"errors":errors+1}
-
-
-def v2_normalise_reason(reason: str) -> str:
-    """Collapse highly specific numeric rejection messages into useful evidence buckets."""
-    raw = str(reason or "").strip().lower()
-    if not raw:
-        return "unspecified"
-
-    def bucket(value: float, width: float, decimals: int = 2) -> str:
-        low = (value // width) * width
-        high = low + width
-        return f"{low:.{decimals}f} to {high:.{decimals}f}"
-
-    match = re.search(r"confidence(?: too low)?\s+(-?\d+(?:\.\d+)?)", raw)
-    if match:
-        value = float(match.group(1))
-        return f"confidence {bucket(value, 0.10, 2)}"
-
-    match = re.search(r"quality(?: too low)?\s+(-?\d+(?:\.\d+)?)", raw)
-    if match:
-        value = float(match.group(1))
-        return f"quality {bucket(value, 0.005, 3)}"
-
-    match = re.search(r"momentum (?:negative|too weak)\s+(-?\d+(?:\.\d+)?)", raw)
-    if match:
-        value = float(match.group(1))
-        return f"momentum {bucket(value, 0.001, 3)}"
-
-    match = re.search(r"pullback outside sniper range\s+(-?\d+(?:\.\d+)?)", raw)
-    if match:
-        value = float(match.group(1))
-        return f"pullback {bucket(value, 0.005, 3)} outside range"
-
-    match = re.search(r"only\s+(\d+)/(\d+)\s+samples", raw)
-    if match:
-        have, need = int(match.group(1)), int(match.group(2))
-        return f"insufficient samples {have}/{need}"
-
-    if "win rate" in raw or "profit factor" in raw or "expectancy" in raw:
-        failures = []
-        if "win rate" in raw: failures.append("win rate")
-        if "profit factor" in raw: failures.append("profit factor")
-        if "expectancy" in raw: failures.append("expectancy")
-        return "expectancy gate: " + " + ".join(failures)
-
-    if "already holding" in raw:
-        return "already holding"
-    if "all v2 gates passed" in raw:
-        return "all V2 gates passed"
-    return raw[:160]
 
 
 def v2_outcomes_summary(symbol: Optional[str] = None) -> Dict[str, Any]:
@@ -6249,28 +6174,6 @@ def money_mode_buy(scans, manual=False):
         except Exception as e:
             messages.append(f"BUY ERROR {symbol}: {e}")
     return " | ".join(messages)
-
-
-def buy_custom_symbol(symbol: str):
-    if TRADEBOT_V2_ENABLED and not PAPER and not TRADEBOT_V2_LIVE_ENABLED:
-        return {"ok": False, "message": "TradeBot V2 validation mode blocks new live buys."}
-    symbol = symbol.upper().strip()
-    if not symbol or not symbol.replace(".", "").replace("-", "").isalnum():
-        return {"ok": False, "message": "Invalid ticker"}
-    if CUSTOM_BUY_REQUIRES_MARKET_OPEN and not get_effective_market_status_payload().get("isOpen", False):
-        return {"ok": False, "message": "Market closed"}
-    can_buy, reason = can_buy_symbol(symbol)
-    if not can_buy:
-        return {"ok": False, "message": f"BUY BLOCKED | {reason}"}
-    quote = get_quote(symbol)
-    if quote["spread"] > MAX_SPREAD:
-        return {"ok": False, "message": f"BUY BLOCKED | {symbol} spread too wide: {quote['spread']:.4f}"}
-    add_symbol_to_universe(symbol, custom=True)
-    fake_scan = {"symbol": symbol, "quality_score": 0.03, "spread": quote["spread"], "short_momentum": 0, "pullback": 0.01}
-    notional = ai_risk_notional(fake_scan)
-    notional = market_buy_notional(symbol, notional, reason="CUSTOM SNIPER BUY", scan=fake_scan)
-    return {"ok": True, "message": f"CUSTOM BUY ${notional:.2f} of {symbol}. Added to managed universe."}
-
 
 
 # =========================
@@ -8481,26 +8384,6 @@ def auto_improve_decision(symbol: str):
             "reason": f"normal history: trades={trades}, PF={profit_factor:.2f}, pnl=${total_pnl:.2f}"}
 
 
-def optimiser_allows_scan(scan):
-    if not PROFIT_OPTIMIZER_ENABLED:
-        return True, "optimiser off"
-    symbol = scan.get("symbol", "")
-    confidence = float(scan.get("confidence", 0.0))
-    if confidence < OPTIMIZER_MIN_CONFIDENCE:
-        return False, f"confidence {confidence:.2f} below optimiser {OPTIMIZER_MIN_CONFIDENCE:.2f}"
-    decision = auto_improve_decision(symbol)
-    if decision["action"] == "BLACKLIST":
-        return False, f"auto-blacklisted: {decision['reason']}"
-    blocked, reason = profit_guardrail_status()
-    if blocked:
-        return False, reason
-    return True, decision["reason"]
-
-
-def optimiser_position_multiplier(symbol):
-    return float(auto_improve_decision(symbol).get("multiplier", 1.0))
-
-
 def optimiser_payload():
     blocked, reason = profit_guardrail_status()
     return {
@@ -8933,10 +8816,6 @@ def auto_universe_payload():
         "trustDefinition": "BOOST/REDUCE/BLACKLIST uses current PnL and profit factor; BLACKLIST symbols are excluded from new entries",
     }
 
-
-
-def weekly_universe_public():
-    return auto_universe_payload()
 
 # =========================
 # STATUS
@@ -10918,17 +10797,6 @@ def backfill_trades_limited(request: Request):
     verify_api_key(request)
     with bot_lock:
         result = backfill_trades_from_alpaca()
-        update_status(BOT_NAME, latest_scans)
-        return result
-
-
-
-
-
-def refresh_universe(request: Request):
-    verify_api_key(request)
-    with bot_lock:
-        result = build_weekly_universe(force=True)
         update_status(BOT_NAME, latest_scans)
         return result
 
@@ -13634,14 +13502,6 @@ def is_quality_blocked_symbol(symbol: str) -> bool:
         return True
     return False
 
-def quality_buy_check(symbol: str):
-    sym = str(symbol).upper().strip()
-    if is_quality_blocked_symbol(sym):
-        return {
-            "ok": False,
-            "reason": f"{sym} blocked by quality-only universe",
-        }
-    return {"ok": True, "reason": "quality approved"}
 
 # Apply immediately on startup/redeploy.
 try:
@@ -21665,12 +21525,6 @@ def _v15_scientist_check():
     return _v157_cached_check("scientist-health", V157_COMPONENT_CACHE_SECONDS,
         lambda: ("PASS" if (payload := v14_scientist_status()).get("enabled", True) else "WARN",
                  "AI Scientist is available.", payload))
-
-
-
-def _v151_table_exists(conn, table: str) -> bool:
-    row = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
-    return bool(row)
 
 
 def _v151_database_doctor_check():
