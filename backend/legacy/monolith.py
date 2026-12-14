@@ -585,6 +585,7 @@ adaptive_universe_runtime_cache: Dict[str, Any] = {"updatedAt": "", "symbols": [
 
 latest_status: Dict[str, Any] = {}
 _STATUS_LOCK = threading.RLock()
+_dashboard_market_snapshot = None
 _stock_scan_snapshot = None
 latest_scans: List[Dict[str, Any]] = []
 v174_final_gate_last_event: Dict[str, Any] = {}
@@ -1268,6 +1269,16 @@ def get_effective_market_status_payload() -> Dict[str, Any]:
 
 def get_market_status_payload():
     return get_effective_market_status_payload()
+
+
+def refresh_dashboard_market_clock():
+    global _dashboard_market_snapshot
+    while True:
+        # This worker never waits for the trading loop or its database writes.
+        snapshot = get_effective_market_status_payload()
+        with _STATUS_LOCK:
+            _dashboard_market_snapshot = snapshot
+        time.sleep(10)
 
 
 def get_quote(symbol: str, *, require_fresh: bool = False):
@@ -10665,6 +10676,8 @@ def get_status():
     with _STATUS_LOCK:
         payload = dict(latest_status)
         payload["stockScan"] = _stock_scan_snapshot
+        if _dashboard_market_snapshot is not None:
+            payload["market"] = _dashboard_market_snapshot
 
     payload["botVersion"] = "v1.1-strict-profit-mode"
     payload.pop("tradeTimeline", None)
@@ -11737,6 +11750,7 @@ def startup_event():
         print(f"STARTUP QUICK STATUS ERROR: {exc}")
     if not bot_thread_started:
         bot_thread_started = True
+        threading.Thread(target=refresh_dashboard_market_clock, daemon=True, name="dashboard-market-clock").start()
         threading.Thread(target=run_bot_loop, daemon=True).start()
     if TRADE_REPLAY_ENABLED and not trade_replay_thread_started:
         trade_replay_thread_started = True
