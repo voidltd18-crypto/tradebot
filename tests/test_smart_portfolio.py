@@ -359,3 +359,111 @@ def test_pool_cycle_status_queues_latest_snapshot_and_legacy_stays_synchronous()
     scope["SMART_PORTFOLIO"] = None
     publish([{"symbol": "AMZN"}])
     assert updates == [[{"symbol": "AMZN"}]]
+
+
+def test_pool_gate_evidence_queue_is_nonblocking_bounded_and_snapshots_scans():
+    import ast
+    import copy
+    import threading
+    from datetime import UTC
+    from pathlib import Path
+    source = Path(__file__).resolve().parents[1] / "backend/legacy/monolith.py"
+    node = next(n for n in ast.parse(source.read_text()).body
+                if isinstance(n, ast.FunctionDef) and n.name == "enqueue_pool_gate_evidence")
+    pending, inflight = {}, set()
+    scope = dict(copy=copy, datetime=datetime, UTC=UTC,
+        _pool_evidence_condition=threading.Condition(), _pool_evidence_pending=pending,
+        _pool_evidence_inflight=inflight, _POOL_EVIDENCE_MAX_PENDING=1)
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), scope)
+    enqueue = scope["enqueue_pool_gate_evidence"]
+    scan = {"symbol": "META", "price_curve": [{"value": 10}]}
+    enqueue(scan, "REJECTED", "sniper_gate", "weak confidence")
+    scan["price_curve"][0]["value"] = 20
+    enqueue(scan, "REJECTED", "sniper_gate", "duplicate")
+    enqueue({"symbol": "AMD"}, "REJECTED", "sniper_gate", "queue at capacity")
+    key = ("META", "REJECTED", "sniper_gate")
+    assert len(pending) == 1
+    assert pending[key][0]["price_curve"][0]["value"] == 10
+    assert pending[key][3] == "weak confidence"
+    assert pending[key][5].tzinfo is UTC
+    pending.clear()
+    inflight.add(key)
+    enqueue(scan, "REJECTED", "sniper_gate", "already processing")
+    assert not pending
+
+
+def test_pool_live_gate_logs_async_but_keeps_actual_rejection_and_legacy_logging():
+    from test_portfolio_allocation_preview import preview_fixture
+    from datetime import UTC
+    scope = preview_fixture()
+    enqueued, synchronously_written = [], []
+    scope.update(SMART_PORTFOLIO=PoolConfig(),
+                 enqueue_pool_gate_evidence=lambda *args: enqueued.append(args),
+                 record_v2_setup_decision=lambda *args: synchronously_written.append(args))
+    scan = dict(symbol="META", confidence=.2, quality_score=.12, spread=.0015,
+                short_momentum=-.01, pullback=.01, ready_to_buy=True,
+                quoteTimestamp=datetime.now(UTC).isoformat())
+    gates = scope["v17_live_entry_gate_pipeline"]
+    assert gates([scan], persist_decisions=True, log_rejections=False) == []
+    assert len(enqueued) == 1 and enqueued[0][1:3] == ("REJECTED", "sniper_gate")
+    assert not synchronously_written
+    scope["SMART_PORTFOLIO"] = None
+    assert gates([scan], persist_decisions=True, log_rejections=False) == []
+    assert len(synchronously_written) == 1
+
+
+def test_evidence_writer_collects_broker_context_before_sqlite_write_and_keeps_timestamp():
+    import ast
+    from pathlib import Path
+    from typing import Any, Dict, Optional
+    from datetime import UTC, timedelta
+    source = Path(__file__).resolve().parents[1] / "backend/legacy/monolith.py"
+    nodes = [n for n in ast.parse(source.read_text()).body if isinstance(n, ast.FunctionDef)
+             and n.name in {"record_v2_setup_decision", "record_v4_market_dna"}]
+    events = []
+    captured_at = datetime.now(UTC) - timedelta(seconds=61)
+    class Connection:
+        def execute(self, sql, args=()):
+            if "INSERT INTO v2_setup_decisions" in sql:
+                events.append(("insert", args[0]))
+            elif "INSERT OR REPLACE INTO v4_market_dna" in sql:
+                events.append(("dna", args[-2]))
+            return SimpleNamespace(lastrowid=1)
+        def commit(self):
+            events.append(("commit",))
+        def close(self):
+            pass
+        def rollback(self):
+            pytest.fail("Unexpected writer rollback")
+
+    def position_count():
+        assert not events, "Broker context must be collected before any write"
+        events.append(("position_count",))
+        return 1
+
+    def v9(conn, decision_id, scan, decision, stage, reason, observed_at, **kwargs):
+        assert observed_at == captured_at
+        assert kwargs == {"pre_enriched": True, "position_count": 1}
+        assert scan["poolEvidenceEnrichmentSkipped"]
+        events.append(("v9",))
+
+    def no_io(*args, **kwargs):
+        pytest.fail("Evidence writer must not re-enrich a stale queued observation or call position management")
+
+    scope = dict(globals(), Dict=Dict, Optional=Optional, Any=Any, UTC=UTC, V2_LOG_DECISIONS=True,
+        TRADEBOT_V2_ENABLED=True, SQLITE_ENABLED=True, V4_MARKET_DNA_ENABLED=True, V9_ENABLED=True,
+        V91_INTELLIGENCE_ENABLED=True, _v91_enrich_scan=no_io, get_all_positions=no_io,
+        _v114_trace_id=lambda s: "trace", _v114_trace=lambda *a, **kw: None,
+        _v2_decision_recently_logged=lambda *a: False, memory_multiplier=lambda s: 1,
+        PREFER_SPREAD_UNDER=.005, MAX_SPREAD=.01, SNIPER_MIN_MOMENTUM=-.003,
+        SNIPER_MIN_PULLBACK=.001, SNIPER_MAX_PULLBACK=.04, research_position_count=position_count,
+        init_db=lambda: None, db_connect=Connection, V2_OUTCOME_HORIZONS_HOURS=[],
+        _v179_session_due_at=lambda at, minutes: at + timedelta(minutes=minutes),
+        _v4_market_regime=lambda: "UNKNOWN", _v4_session_name=lambda at: "US_MORNING",
+        _v4_index_move=lambda sym: None, _v9_capture_snapshot=v9)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), scope)
+    scope["record_v2_setup_decision"](
+        {"symbol": "META", "price": 10}, "REJECTED", "sniper_gate", "weak confidence",
+        captured_at=captured_at)
+    assert events == [("position_count",), ("insert", captured_at.isoformat()),
+                      ("dna", 1), ("v9",), ("commit",)]

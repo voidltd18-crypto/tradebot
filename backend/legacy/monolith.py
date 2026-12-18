@@ -5,6 +5,7 @@ import secrets
 import hashlib
 import shutil
 import gc
+import copy
 MAX_TRADING_CAPITAL = float(os.getenv("MAX_TRADING_CAPITAL", "200") or 200)
 
 import sqlite3
@@ -596,6 +597,10 @@ _dashboard_pool_cash_snapshot = None
 _pool_full_status_event = threading.Event()
 _pool_full_status_lock = threading.Lock()
 _pool_full_status_scans = []
+_pool_evidence_condition = threading.Condition()
+_pool_evidence_pending = {}
+_pool_evidence_inflight = set()
+_POOL_EVIDENCE_MAX_PENDING = 64
 _stock_scan_snapshot = None
 latest_scans: List[Dict[str, Any]] = []
 v174_final_gate_last_event: Dict[str, Any] = {}
@@ -3167,7 +3172,54 @@ def v114_recent_traces(limit: int = 50) -> Dict[str, Any]:
         "captureVerified":None if r[7] is None else bool(r[7]),"corePresent":r[8]} for r in rows]}
 
 
-def record_v2_setup_decision(scan: Dict[str, Any], decision: str, stage: str, reason: str, profile: Optional[Dict[str, Any]] = None):
+def enqueue_pool_gate_evidence(scan, decision, stage, reason, profile=None):
+    """Best-effort research logging only. Never wait for DB or market data."""
+    key = (str(scan.get("symbol") or "").upper(), str(decision), str(stage))
+    try:
+        with _pool_evidence_condition:
+            # The existing evidence writer deduplicates this same key. Avoid an
+            # unbounded backlog of identical observations while the writer is busy.
+            if key in _pool_evidence_pending or key in _pool_evidence_inflight:
+                return
+            if len(_pool_evidence_pending) >= _POOL_EVIDENCE_MAX_PENDING:
+                print("SMART PORTFOLIO EVIDENCE BACKLOG | queue full; diagnostic observation skipped", flush=True)
+                return
+            _pool_evidence_pending[key] = (copy.deepcopy(scan), decision, stage, reason,
+                                           copy.deepcopy(profile), datetime.now(UTC))
+            _pool_evidence_condition.notify()
+
+    except Exception as exc:
+        print(f"SMART PORTFOLIO EVIDENCE QUEUE ERROR | {type(exc).__name__}", flush=True)
+
+def pool_gate_evidence_worker():
+    """A single bounded worker performs advisory evidence writes outside bot_lock."""
+    while True:
+        with _pool_evidence_condition:
+            _pool_evidence_condition.wait_for(lambda: bool(_pool_evidence_pending))
+            key = next(iter(_pool_evidence_pending))
+            scan, decision, stage, reason, profile, captured_at = _pool_evidence_pending.pop(key)
+            _pool_evidence_inflight.add(key)
+        started = time.monotonic()
+        try:
+            record_v2_setup_decision(scan, decision, stage, reason, profile, captured_at=captured_at)
+            print(f"SMART PORTFOLIO EVIDENCE PROCESSED | {key[0]} {decision} seconds={time.monotonic() - started:.1f}", flush=True)
+        except Exception as exc:
+            print(f"SMART PORTFOLIO EVIDENCE ERROR | {key[0]} {type(exc).__name__}", flush=True)
+        finally:
+            with _pool_evidence_condition:
+                _pool_evidence_inflight.discard(key)
+
+
+def research_position_count():
+    """Read-only count for research; no ownership checks, peak writes or quotes."""
+    try:
+        return sum(1 for pos in trading_client.get_all_positions()
+                   if float(pos.qty) > 0 and abs(float(pos.market_value)) >= POSITION_DUST_VALUE_USD)
+    except Exception:
+        return 0
+
+
+def record_v2_setup_decision(scan: Dict[str, Any], decision: str, stage: str, reason: str, profile: Optional[Dict[str, Any]] = None, *, captured_at: Optional[datetime] = None):
     symbol = str(scan.get("symbol") or "").upper().strip()
     trace_id = _v114_trace_id(symbol or "UNKNOWN")
     writer = str(scan.get("decision_writer") or scan.get("source_module") or "scanner_unified")
@@ -3184,11 +3236,15 @@ def record_v2_setup_decision(scan: Dict[str, Any], decision: str, stage: str, re
                     detail="matching decision/stage already logged inside dedupe window")
         return
     profile = profile or {}
+    observed_at = captured_at or datetime.now(UTC)
+    capture_delay = max(0.0, (datetime.now(UTC) - observed_at).total_seconds())
 
     # V11.3 surgical repair: enrich the exact scan object that is persisted.
     # This is logging-only and cannot alter the already-made trading decision.
     capture_scan = dict(scan)
-    if globals().get("V91_INTELLIGENCE_ENABLED", False) and globals().get("_v91_enrich_scan"):
+    if captured_at is not None and capture_delay > 60:
+        capture_scan["poolEvidenceEnrichmentSkipped"] = "Queued observation is older than 60 seconds"
+    elif globals().get("V91_INTELLIGENCE_ENABLED", False) and globals().get("_v91_enrich_scan"):
         try:
             capture_scan = _v91_enrich_scan(capture_scan)
             core_now = [k for k in globals().get("V112_CORE_RICH_FIELDS", ()) if _v112_present(capture_scan.get(k))]
@@ -3219,7 +3275,14 @@ def record_v2_setup_decision(scan: Dict[str, Any], decision: str, stage: str, re
             "multiplier": memory_multiplier(symbol),
         },
         "v2": profile,
+        "captureDelaySeconds": round(capture_delay, 2),
+        "enrichmentSkipped": scan.get("poolEvidenceEnrichmentSkipped"),
     }
+    # Capture external research context before opening a write transaction.
+    # get_all_positions() can itself write verified position peaks: using it
+    # inside the transaction previously caused SQLite to wait on its own lock.
+    position_count = research_position_count() if V4_MARKET_DNA_ENABLED or globals().get("V9_ENABLED", False) else 0
+    conn = None
     try:
         init_db()
         conn = db_connect()
@@ -3231,7 +3294,7 @@ def record_v2_setup_decision(scan: Dict[str, Any], decision: str, stage: str, re
                 historical_profit_factor, historical_expectancy_pct, payload_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                datetime.now(UTC).isoformat(), symbol, str(decision), str(stage), str(reason)[:1000],
+                observed_at.isoformat(), symbol, str(decision), str(stage), str(reason)[:1000],
                 float(scan.get("price") or 0.0), float(scan.get("confidence") or 0.0),
                 float(scan.get("quality_score") or 0.0), float(scan.get("short_momentum") or 0.0),
                 float(scan.get("pullback") or 0.0), float(scan.get("spread") or 0.0),
@@ -3245,7 +3308,7 @@ def record_v2_setup_decision(scan: Dict[str, Any], decision: str, stage: str, re
         # V17.9 Decision Audit: every rejected live-gate decision gets independent
         # 15m/30m/1h/2h forward checkpoints. Advisory evidence only.
         if decision_id > 0 and str(decision).upper() == "REJECTED" and float(scan.get("price") or 0.0) > 0:
-            audit_at = datetime.now(UTC)
+            audit_at = observed_at
             for audit_minutes in (15, 30, 60, 120):
                 conn.execute(
                     """INSERT OR IGNORE INTO v179_decision_audit
@@ -3257,7 +3320,6 @@ def record_v2_setup_decision(scan: Dict[str, Any], decision: str, stage: str, re
                 )
         _v114_trace(trace_id, symbol, writer, "BASE_DECISION_WRITTEN", stage, decision, decision_id=decision_id,
                     success=decision_id > 0, detail="v2_setup_decisions insert completed", conn=conn)
-        observed_at = datetime.now(UTC)
         entry_price = float(scan.get("price") or 0.0)
         if decision_id > 0 and entry_price > 0:
             for horizon_hours in V2_OUTCOME_HORIZONS_HOURS:
@@ -3270,10 +3332,11 @@ def record_v2_setup_decision(scan: Dict[str, Any], decision: str, stage: str, re
                      _v2_sample_key(symbol, str(stage), str(decision), observed_at)),
                 )
         if decision_id > 0 and V4_MARKET_DNA_ENABLED:
-            record_v4_market_dna(conn, decision_id, scan, decision, stage, reason, observed_at)
+            record_v4_market_dna(conn, decision_id, scan, decision, stage, reason, observed_at, position_count=position_count)
         if decision_id > 0 and globals().get("V9_ENABLED", False):
             try:
-                _v9_capture_snapshot(conn, decision_id, scan, decision, stage, reason, observed_at)
+                _v9_capture_snapshot(conn, decision_id, scan, decision, stage, reason, observed_at,
+                                     pre_enriched=True, position_count=position_count)
                 _v114_trace(trace_id, symbol, writer, "RICH_SNAPSHOT_WRITTEN", stage, decision,
                             decision_id=decision_id, success=True, detail="v9_market_memory capture completed", conn=conn)
             except Exception as v9_error:
@@ -3284,9 +3347,16 @@ def record_v2_setup_decision(scan: Dict[str, Any], decision: str, stage: str, re
                     decision_id=decision_id, success=True, conn=conn)
         conn.commit()
         conn.close()
+        conn = None
         _v114_trace(trace_id, symbol, writer, "PIPELINE_COMMITTED", stage, decision,
                     decision_id=decision_id, success=True, detail="all decision evidence committed")
     except Exception as e:
+        if conn is not None:
+            try:
+                conn.rollback()
+                conn.close()
+            except Exception:
+                pass
         print(f"V2 DECISION LOG ERROR {symbol}: {e}")
         _v114_trace(trace_id, symbol or "UNKNOWN", writer, "PIPELINE_FAILED", stage, decision,
                     success=False, detail=str(e))
@@ -4672,7 +4742,10 @@ def pick_money_mode_stocks(
                 "quoteTimestamp": scan.get("quoteTimestamp"),
             }
         if persist_decisions:
-            record_v2_setup_decision(scan, decision, stage, reason, profile)
+            if globals().get("SMART_PORTFOLIO") is not None:
+                enqueue_pool_gate_evidence(scan, decision, stage, reason, profile)
+            else:
+                record_v2_setup_decision(scan, decision, stage, reason, profile)
 
     candidates = []
     for scan in scans:
@@ -9748,14 +9821,9 @@ def _v4_market_regime() -> str:
 
 
 def record_v4_market_dna(conn, decision_id: int, scan: Dict[str, Any], decision: str,
-                         stage: str, reason: str, observed_at: datetime) -> None:
-    """Persist the exact context available to the live bot. It never changes an order decision."""
+                         stage: str, reason: str, observed_at: datetime, *, position_count: int = 0) -> None:
+    """Persist research context without broker I/O or nested SQLite writes."""
     try:
-        position_count = 0
-        try:
-            position_count = len(get_all_positions())
-        except Exception:
-            pass
         payload = {
             "confidenceLabel": scan.get("confidence_label"),
             "sniperReason": scan.get("sniper_reason"),
@@ -11970,6 +12038,7 @@ def startup_event():
         if globals().get("SMART_PORTFOLIO") is not None:
             threading.Thread(target=refresh_dashboard_pool_cash, daemon=True, name="dashboard-pool-cash").start()
             threading.Thread(target=refresh_pool_dashboard_status, daemon=True, name="dashboard-pool-status").start()
+            threading.Thread(target=pool_gate_evidence_worker, daemon=True, name="pool-evidence").start()
         threading.Thread(target=run_bot_loop, daemon=True).start()
     if TRADE_REPLAY_ENABLED and not trade_replay_thread_started:
         trade_replay_thread_started = True
@@ -16192,11 +16261,12 @@ def _v91_enrich_scan(scan: Dict[str, Any]) -> Dict[str, Any]:
     return enriched
 
 def _v9_capture_snapshot(conn, decision_id: int, scan: Dict[str, Any], decision: str,
-                         stage: str, reason: str, observed_at: datetime, source: str = "live") -> None:
+                         stage: str, reason: str, observed_at: datetime, source: str = "live",
+                         *, pre_enriched: bool = False, position_count: Optional[int] = None) -> None:
     symbol=str(scan.get("symbol") or "").upper().strip()
     if not symbol or decision_id <= 0:
         return
-    if source == "live":
+    if source == "live" and not pre_enriched:
         scan = _v91_enrich_scan(scan)
     dna=conn.execute("SELECT market_regime,session_name,weekday,hour_utc,spy_move,qqq_move,position_count FROM v4_market_dna WHERE decision_id=?",(decision_id,)).fetchone()
     if dna:
@@ -16207,8 +16277,11 @@ def _v9_capture_snapshot(conn, decision_id: int, scan: Dict[str, Any], decision:
     else:
         regime=_v4_market_regime(); session=_v4_session_name(observed_at); weekday=observed_at.weekday(); hour=observed_at.hour
         spy=_v4_index_move("SPY"); qqq=_v4_index_move("QQQ")
-        try: positions=len(trading_client.get_all_positions())
-        except Exception: positions=0
+        if position_count is not None:
+            positions=position_count
+        else:
+            try: positions=len(trading_client.get_all_positions())
+            except Exception: positions=0
     payload={
         "schemaVersion":1,
         "explanation":{
