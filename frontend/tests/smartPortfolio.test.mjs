@@ -54,8 +54,8 @@ test("already held symbols excluded, checkboxes deduplicate, target bounded", ()
   assert.deepEqual(p.rows.map(r => r.symbol), ["META", "AMD"]);
   assert.equal(p.rows[0].existing, true);
   assert.equal(p.rows[0].targetUsd, 0);
-  assert.equal(p.weightPct, 20);
-  assert.equal(p.targetUsd, 148.05);
+  assert.equal(p.weightPct, 100);
+  assert.equal(p.targetUsd, 740.28);
 });
 
 test("only a fresh existing live plan is displayed, never synthesized", () => {
@@ -88,4 +88,17 @@ test("no new scenario allocation when five stocks already held", () => {
   const p = preview({ data: { ...data, positions: ["MARA", "AAPL", "MSFT", "TSLA", "AVGO"].map(symbol => ({ symbol })) } });
   assert.equal(p.scenarioSlots, 0);
   assert.equal(p.targetUsd, 0);
+});
+
+
+test("100% target is bounded by all available cash across multiple selected stocks", () => {
+  for (const weight of [50, 75, 100, 1000]) {
+    const p = preview({ weight });
+    assert.equal(p.targetUsd, 740.28);
+    assert.equal(p.reserveUsd, 0);
+    assert.ok(p.rows.every(row => row.targetUsd >= 0));
+  }
+  const p = preview({ weight: 100 });
+  assert.equal(p.rows.filter(row => row.targetUsd > 0).length, 1);
+  assert.equal(p.weightPct, 100);
 });

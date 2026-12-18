@@ -83,6 +83,10 @@ def test_pool_cash_preserves_vault_and_prevents_margin_and_risk_override(tmp_pat
     assert pool_target_notional(cash) == 11.96
     assert pool_target_notional(cash, 2) == 2
     assert pool_target_notional(cash, weight_pct=1) == 5.98
+    assert pool_target_notional(cash, weight_pct=100) == 598.0
+    assert pool_target_notional(cash, 15, weight_pct=100) == 15
+    with pytest.raises(ValueError):
+        pool_target_notional(cash, weight_pct=100.5)
     # The existing 0.5%-equity risk cap remains the final tighter order limit.
     assert cap_stock_buy_notional(requested=pool_target_notional(cash), equity=broker.account.equity,
         cash=broker.account.cash, buying_power=broker.account.buying_power, stop_distance_pct=10, minimum_order=1) == 3.69
@@ -217,6 +221,8 @@ def test_actual_planner_limits_one_new_buy_even_with_full_buy_legacy_flags():
     assert plan["smartPortfolioEnabled"] is True
     assert len(plan["allocations"]) == 1
     assert plan["allocations"][0]["notionalUsd"] == 3.69
+    scope["SMART_PORTFOLIO"] = PoolConfig(weight_pct=Decimal("100"))
+    assert scope["api_v16_portfolio_status"](None)["allocations"][0]["notionalUsd"] == 3.69
     scope["SMART_PORTFOLIO"] = PoolConfig(equity_cap=Decimal(".02"), weight_pct=Decimal("1"))
     plan = scope["api_v16_portfolio_status"](None)
     assert plan["allocations"][0]["notionalUsd"] == 6.0
@@ -234,7 +240,12 @@ def test_live_settings_persist_and_validate_without_changing_cap(tmp_path):
     env = {"TRADEBOT_SMART_PORTFOLIO_ENABLED": "true", "TRADEBOT_SMART_PORTFOLIO_EQUITY_CAP": ".02",
            "TRADEBOT_SMART_PORTFOLIO_SETTINGS_FILE": str(path)}
     assert load_pool_config(env) == updated
-    for payload in ({"symbols": ["MARA"], "weightPct": 2}, {"symbols": ["META"], "weightPct": 20},
+    updated = save_pool_settings(cfg, {"symbols": ["META"], "weightPct": 100}, path)
+    assert updated.weight_pct == Decimal("100") and updated.equity_cap == Decimal(".02")
+    assert updated.payload()["maxWeightPct"] == 100
+    assert load_pool_config(env) == updated
+    for payload in ({"symbols": ["MARA"], "weightPct": 2}, {"symbols": ["META"], "weightPct": 100.5},
+                    {"symbols": ["META"], "weightPct": 0}, {"symbols": ["META"], "weightPct": 1.1},
                     {"symbols": ["META"], "weightPct": "NaN"}):
         with pytest.raises(ValueError):
             save_pool_settings(cfg, payload, path)
