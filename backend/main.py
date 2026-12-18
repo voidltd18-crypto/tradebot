@@ -168,3 +168,55 @@ def _stock_broker_audit():
         print(f"STOCK BROKER AUDIT | {exc}", flush=True)
     except Exception as exc:
         print(f"STOCK BROKER AUDIT | unverified ({broker_failure_category(exc)})", flush=True)
+
+
+# Smart Portfolio settings: authenticated, non-order configuration only. The
+# feature must be explicitly enabled on the service before the UI can change it.
+from backend.smart_portfolio import POOL_SYMBOLS, save_pool_settings
+from threading import Lock
+from fastapi import Body
+
+_pool_settings_lock = Lock()
+
+
+def _smart_portfolio_settings_payload():
+    pool = _legacy.SMART_PORTFOLIO
+    if pool is None:
+        return {"enabled": False, "executionEnabled": False, "weightPct": 2, "maxWeightPct": 2,
+                "stockLimit": 5, "profitTargetPct": 2, "symbols": sorted(POOL_SYMBOLS)}
+    return {**pool.payload(), "executionEnabled": bool(_legacy.LIVE_STOCK_TRIAL and _legacy.bot_enabled
+            and not _legacy.emergency_stop and not _legacy.TRADEBOT_STOCK_BUYS_PAUSED)}
+
+
+@app.get("/v19/smart-portfolio/settings")
+def smart_portfolio_settings(request: Request):
+    _legacy.verify_api_key(request)
+    return _smart_portfolio_settings_payload()
+
+
+@app.post("/v19/smart-portfolio/settings")
+def update_smart_portfolio_settings(request: Request, payload: dict = Body(...)):
+    _legacy.verify_api_key(request)
+    with _pool_settings_lock:
+        pool = _legacy.SMART_PORTFOLIO
+        if pool is None:
+            raise HTTPException(409, "Smart Portfolio execution is not enabled on this service")
+        try:
+            _legacy.SMART_PORTFOLIO = save_pool_settings(pool, payload)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except OSError:
+            raise HTTPException(503, "Unable to persist Smart Portfolio settings") from None
+        updated = _smart_portfolio_settings_payload()
+        print("SMART PORTFOLIO SETTINGS | stocks=%s weight_pct=%s" %
+              (",".join(updated["symbols"]), updated["weightPct"]), flush=True)
+        return updated
+
+
+@app.on_event("startup")
+def log_smart_portfolio_mode():
+    settings = _smart_portfolio_settings_payload()
+    if settings["enabled"]:
+        print("SMART PORTFOLIO LIVE CONFIG | stock_limit=%s weight_pct=%s equity_cap_pct=%s execution_enabled=%s" %
+              (settings["stockLimit"], settings["weightPct"], settings["equityCapPct"],
+               settings["executionEnabled"]), flush=True)

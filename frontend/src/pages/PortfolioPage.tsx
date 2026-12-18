@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { Card } from "../components/Card";
+import { SmartPortfolioPanel } from "../components/SmartPortfolioPanel";
 import { API_URL, readJson } from "../lib/api";
 import { gbp, pct, usd } from "../lib/format";
 import type { AnyObj } from "../lib/types";
 
-export function PortfolioPage({ authToken }: { authToken: string }) {
+export function PortfolioPage({ authToken, data, connected }: { authToken: string; data: AnyObj; connected: boolean }) {
   const [plan, setPlan] = useState<AnyObj>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -22,6 +23,7 @@ export function PortfolioPage({ authToken }: { authToken: string }) {
   const rows = Array.isArray(plan?.allocations) ? plan.allocations : [];
   const rejected = Array.isArray(plan?.entryGateAudit?.decisions) ? plan.entryGateAudit.decisions : [];
   return <main className="grid two">
+    <SmartPortfolioPanel data={data} plan={error ? {} : plan} connected={connected} authToken={authToken} />
     <Card title="AI Portfolio Brain" wide>
       <div className="actions"><button onClick={load} disabled={loading}>{loading ? "Loading..." : "Refresh Plan"}</button></div>
       {error && <p className="notice loss">{error}</p>}
