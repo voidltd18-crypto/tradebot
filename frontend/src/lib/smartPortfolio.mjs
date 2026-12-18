@@ -24,21 +24,26 @@ export function smartPortfolioPreview({
   // A zero vault balance is meaningful. Never fall back to buying power alone.
   const account = data.account ?? {};
   const vault = data.banking?.profitVault ?? {};
-  const figures = [account.cash, account.buyingPower, vault.workingCapitalUsd].map(number);
+  const independent = Object.prototype.hasOwnProperty.call(data, "smartPortfolioCashSnapshot");
+  const snapshot = data.smartPortfolioCashSnapshot ?? {};
+  const figures = (independent ? [snapshot.availableUsd] : [account.cash, account.buyingPower, vault.workingCapitalUsd]).map(number);
   const cashGbp = number(account.cashGbp);
   const cashUsd = number(account.cash);
-  const rate = number(data.fx?.usdToGbp) ?? (cashGbp !== null && cashUsd > 0 ? cashGbp / cashUsd : null);
-  const verified = connected && data.statusCacheReady === true
-    && fresh(data.accountSnapshotUpdatedAt ?? (data.quickStatus === true ? data.quickStatusUpdatedAt : null), now)
-    && figures.every(n => n !== null && n >= 0)
-    && Array.isArray(data.positions);
+  const rate = independent ? number(snapshot.usdToGbp) : number(data.fx?.usdToGbp) ?? (cashGbp !== null && cashUsd > 0 ? cashGbp / cashUsd : null);
+  const snapshotAt = independent ? snapshot.checkedAt : data.accountSnapshotUpdatedAt ?? (data.quickStatus === true ? data.quickStatusUpdatedAt : null);
+  const positions = independent ? snapshot.positions : data.positions;
+  const capacity = independent ? {openStockPositions: snapshot.openStockPositions, stockPositionLimit: snapshot.stockLimit, availableSlots: snapshot.availableSlots} : data.positionCapacity;
+  const verified = connected && (independent ? snapshot.ok === true : data.statusCacheReady === true)
+    && fresh(snapshotAt, now) && figures.every(n => n !== null && n >= 0) && Array.isArray(positions)
+    && (!independent || (Number.isInteger(snapshot.openStockPositions) && snapshot.openStockPositions >= 0 && snapshot.stockLimit === POOL_STOCK_LIMIT));
+  const cashReason = !connected ? "Dashboard disconnected" : independent && snapshot.ok !== true ? (snapshot.reason || "Refreshing broker cash") : !fresh(snapshotAt, now) ? "Account snapshot is stale" : "Account or protected cash could not be verified";
   const cashCents = verified ? Math.floor(Math.min(...figures) * 100 + 1e-7) : null;
   const weightPct = Math.min(POOL_MAX_WEIGHT_PCT, Math.max(0.5, number(weight) ?? 2));
   const symbols = POOL_STOCKS.filter(s => array(selected).includes(s));
-  const held = new Set(array(data.positions).map(symbolOf));
+  const held = new Set(array(positions).map(symbolOf));
   // The preview cannot assume a holding is crypto unless explicitly identified.
-  const stockSymbols = new Set(array(data.positions).filter(p => !String(p?.assetClass ?? "").toLowerCase().includes("crypto")).map(symbolOf).filter(Boolean));
-  const brokerStockCount = number(data.positionCapacity?.openStockPositions);
+  const stockSymbols = new Set(array(positions).filter(p => !String(p?.assetClass ?? "").toLowerCase().includes("crypto")).map(symbolOf).filter(Boolean));
+  const brokerStockCount = number(capacity?.openStockPositions);
   const existingStockCount = Math.max(stockSymbols.size, brokerStockCount ?? 0);
   const scenarioSlots = Math.max(0, POOL_STOCK_LIMIT - existingStockCount);
   let remainingSlots = scenarioSlots;
@@ -64,7 +69,7 @@ export function smartPortfolioPreview({
     const quoteFresh = fresh(gate?.quoteTimestamp ?? allocation?.quoteTimestamp, now);
     const amount = number(allocation?.notionalUsd);
     const hasLivePlan = !existing && planFresh && currentMarket && quoteFresh
-      && plan.status === "READY" && number(data.positionCapacity?.availableSlots) > 0
+      && plan.status === "READY" && number(capacity?.availableSlots) > 0
       && fresh(allocation?.quoteTimestamp, now)
       && amount !== null && amount > 0 && (!approved || approved.has(symbol));
     let status = "Waiting for current broker and scanner data";
@@ -81,13 +86,13 @@ export function smartPortfolioPreview({
   });
   const totalCents = rows.reduce((sum, row) => sum + Math.round(row.targetUsd * 100), 0);
   return {
-    verified, weightPct, rows, existingStockCount, scenarioSlots, rate: rate !== null && rate > 0 ? rate : null,
+    verified, cashReason, snapshotAt, independent, weightPct, rows, existingStockCount, scenarioSlots, rate: rate !== null && rate > 0 ? rate : null,
     availableUsd: cashCents === null ? null : cashCents / 100,
     targetUsd: totalCents / 100,
     reserveUsd: cashCents === null ? null : Math.max(0, cashCents - totalCents) / 100,
     // A scenario target, not the current automatic exit rule and not a return forecast.
     hypotheticalProfitUsd: totalCents / 100 * 0.02,
-    liveLimit: number(data.positionCapacity?.stockPositionLimit),
-    availableSlots: number(data.positionCapacity?.availableSlots),
+    liveLimit: number(capacity?.stockPositionLimit),
+    availableSlots: verified ? number(capacity?.availableSlots) : null,
   };
 }

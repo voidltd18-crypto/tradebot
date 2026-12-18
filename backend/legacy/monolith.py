@@ -26,7 +26,7 @@ from backend.read_only_broker import ReadOnlyTradingClient, StockTrialTradingCli
 from backend.stock_buy_risk import ROUND_TRIP_COST_ALLOWANCE, cap_stock_buy_notional
 from backend.smart_portfolio import (
     POOL_SYMBOLS, load_pool_config, pool_target_notional, protected_pool_cash, verified_vault_reserve,
-    verify_pool_entry_asset_and_session,
+    verify_pool_entry_asset_and_session, read_pool_dashboard_snapshot,
 )
 from backend.stock_broker_state import STOCK_QUOTE_MAX_AGE_SECONDS
 from backend.stock_sell_preview import stock_sell_preview
@@ -592,6 +592,7 @@ adaptive_universe_runtime_cache: Dict[str, Any] = {"updatedAt": "", "symbols": [
 latest_status: Dict[str, Any] = {}
 _STATUS_LOCK = threading.RLock()
 _dashboard_market_snapshot = None
+_dashboard_pool_cash_snapshot = None
 _stock_scan_snapshot = None
 latest_scans: List[Dict[str, Any]] = []
 v174_final_gate_last_event: Dict[str, Any] = {}
@@ -1285,6 +1286,30 @@ def refresh_dashboard_market_clock():
         with _STATUS_LOCK:
             _dashboard_market_snapshot = snapshot
         time.sleep(10)
+
+
+def refresh_dashboard_pool_cash():
+    """Keep the dashboard cash view current even if a market scan takes minutes."""
+    global _dashboard_pool_cash_snapshot
+    last_state = None
+    while True:
+        pool = globals().get("SMART_PORTFOLIO")
+        if pool is not None:
+            try:
+                snapshot = read_pool_dashboard_snapshot(
+                    trading_client, pool, MIN_ORDER_NOTIONAL,
+                    smart_portfolio_available_cash, get_usd_to_gbp_rate,
+                )
+            except Exception:
+                snapshot = {"ok": False, "reason": "Portfolio cash refresh unavailable",
+                            "checkedAt": datetime.now(UTC).isoformat()}
+            with _STATUS_LOCK:
+                _dashboard_pool_cash_snapshot = snapshot
+            state = "ready" if snapshot.get("ok") else snapshot.get("reason", "unavailable")
+            if state != last_state:
+                print(f"SMART PORTFOLIO CASH SNAPSHOT | {state}", flush=True)
+                last_state = state
+        time.sleep(30)
 
 
 def get_quote(symbol: str, *, require_fresh: bool = False):
@@ -10772,6 +10797,8 @@ def get_status():
         payload["stockScan"] = _stock_scan_snapshot
         if _dashboard_market_snapshot is not None:
             payload["market"] = _dashboard_market_snapshot
+        if globals().get("SMART_PORTFOLIO") is not None:
+            payload["smartPortfolioCashSnapshot"] = _dashboard_pool_cash_snapshot
 
     payload["botVersion"] = "v1.1-strict-profit-mode"
     payload.pop("tradeTimeline", None)
@@ -11845,6 +11872,8 @@ def startup_event():
     if not bot_thread_started:
         bot_thread_started = True
         threading.Thread(target=refresh_dashboard_market_clock, daemon=True, name="dashboard-market-clock").start()
+        if globals().get("SMART_PORTFOLIO") is not None:
+            threading.Thread(target=refresh_dashboard_pool_cash, daemon=True, name="dashboard-pool-cash").start()
         threading.Thread(target=run_bot_loop, daemon=True).start()
     if TRADE_REPLAY_ENABLED and not trade_replay_thread_started:
         trade_replay_thread_started = True

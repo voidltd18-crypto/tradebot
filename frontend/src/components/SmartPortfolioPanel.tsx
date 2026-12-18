@@ -91,7 +91,8 @@ export function SmartPortfolioPanel({ data, plan, connected, authToken }: {
     {enabled && !dirty && !message && <p className="muted">Current settings are already saved. Move the slider or change selected stocks to enable Apply.</p>}
     {message && <p className="notice gain">{message}</p>}
     {error && <p className="notice loss">{error}</p>}
-    {!preview.verified && <p className="notice loss">Current account and protected cash snapshot unavailable. No funded estimate shown.</p>}
+    {!preview.verified && <p className="notice loss">{preview.cashReason}. No funded estimate shown.</p>}
+    {preview.verified && preview.independent && <p className="muted">Broker cash updated {new Date(preview.snapshotAt).toLocaleTimeString()} · refreshed independently of the trading scanner.</p>}
     <div style={{ display: "flex", flexWrap: "wrap", gap: 22, alignItems: "center", marginBottom: 18 }}>
       <div role="img" aria-label={preview.verified ? `Scenario allocates ${cash ? (100 * preview.targetUsd / cash).toFixed(1) : "0"} percent of free cash` : "Allocation unavailable"}
         style={{ width: 164, height: 164, flexShrink: 0, borderRadius: "50%", background: donut, display: "grid", placeItems: "center" }}>

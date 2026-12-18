@@ -5,6 +5,7 @@ remain authoritative. The sole purpose is bounded multi-position admission and
 cash sizing using verified broker state. Disabled by default.
 """
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
 import json
 import os
@@ -206,3 +207,54 @@ def verify_pool_entry_asset_and_session(broker, symbol, config):
         raise ValueError("BUY BLOCKED | asset not verified as active fractional US equity")
     if broker.get_clock().is_open is not True:
         raise ValueError("BUY BLOCKED | broker regular market session closed")
+
+
+def read_pool_dashboard_snapshot(broker, config, minimum_order, available_cash, fx_rate):
+    """Read-only dashboard snapshot independent of the scanner and order path."""
+    timestamp = datetime.now(timezone.utc).isoformat()
+    def unavailable(reason):
+        return {"ok": False, "checkedAt": timestamp, "reason": reason}
+    try:
+        account = stock_account(broker)
+    except Exception:
+        return unavailable("Broker account unavailable")
+    try:
+        cash = _number(available_cash(account))
+        ceiling = min(_number(account.cash), _number(account.buying_power), _number(account.equity))
+        if cash > ceiling:
+            raise ValueError("Protected cash above account ceiling")
+        minimum = _number(minimum_order)
+        if minimum <= 0:
+            raise ValueError("Invalid minimum order")
+        cash = cash.quantize(CENT, rounding=ROUND_DOWN)
+    except Exception:
+        return unavailable("Protected cash could not be verified")
+    try:
+        raw_positions = broker.get_all_positions()
+        if not isinstance(raw_positions, list):
+            raise ValueError("Invalid broker positions")
+        seen, positions = set(), []
+        for position in raw_positions:
+            symbol = position.symbol
+            kind = getattr(position.asset_class, "value", position.asset_class)
+            qty = _number(position.qty)
+            if not isinstance(symbol, str) or not symbol.strip() or symbol in seen or kind not in ("us_equity", "crypto"):
+                raise ValueError("Invalid broker position")
+            seen.add(symbol)
+            if qty > 0:
+                positions.append({"symbol": symbol, "assetClass": kind})
+        stock_count = sum(p["assetClass"] == "us_equity" for p in positions)
+    except Exception:
+        return unavailable("Broker stock positions could not be verified")
+    try:
+        rate = _number(fx_rate())
+        rate = float(rate) if rate > 0 else None
+    except Exception:
+        rate = None
+    try:
+        slots = min(max(0, config.stock_limit - stock_count), int(cash // minimum)) if verify_entry_slot(broker) else 0
+    except Exception:
+        slots = None  # Cash can still be displayed; no verified live slot count.
+    return {"ok": True, "checkedAt": timestamp, "availableUsd": float(cash), "usdToGbp": rate,
+            "positions": positions, "openStockPositions": stock_count,
+            "stockLimit": config.stock_limit, "availableSlots": slots}
