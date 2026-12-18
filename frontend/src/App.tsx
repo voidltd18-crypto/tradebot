@@ -100,7 +100,7 @@ export default function App() {
         {tab === "overview" && <OverviewPage {...bot} positionGlowStyle={positionGlowStyle} onExportFullBot={() => setExportRequested(true)} exportBusy={exportRequested} />}
         {tab === "positions" && <PositionsPage positions={bot.positions} rate={bot.rate} positionGlowStyle={positionGlowStyle} authToken={bot.authToken} />}
         <Suspense fallback={<PageLoading />}>
-          {tab === "portfolio" && <PortfolioPage authToken={bot.authToken} />}
+          {tab === "portfolio" && <PortfolioPage authToken={bot.authToken} data={bot.data} connected={bot.status === "Connected"} />}
           {tab === "reports" && <ReportsPage reports={bot.reports} data={bot.data} rate={bot.rate} closedTrades={bot.closedTrades} chartCurrency={bot.chartCurrency} setChartCurrency={bot.setChartCurrency} reportsLoading={bot.reportsLoading} reportsError={bot.reportsError} reportsUpdatedAt={bot.reportsUpdatedAt} loadReports={bot.loadReports} authToken={bot.authToken} />}
           {tab === "intelligence" && <IntelligencePage authToken={bot.authToken} marketRegime={bot.marketRegime} botHealth={bot.botHealth} aiConfidence={bot.aiConfidence} fetchData={bot.fetchData} />}
           {tab === "explorer" && <ExplorerPage data={bot.data} stockQuery={bot.stockQuery} setStockQuery={bot.setStockQuery} stockResults={bot.stockResults} setStockResults={bot.setStockResults} stockSearchLoading={bot.stockSearchLoading} searchStocks={bot.searchStocks} action={bot.action} />}

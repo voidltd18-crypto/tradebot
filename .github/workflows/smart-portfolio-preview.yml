@@ -1,0 +1,26 @@
+name: Smart Portfolio preview
+on:
+  pull_request:
+    paths:
+      - 'frontend/src/lib/smartPortfolio.mjs'
+      - 'frontend/src/components/SmartPortfolioPanel.tsx'
+      - 'frontend/src/pages/PortfolioPage.tsx'
+      - 'frontend/src/App.tsx'
+      - 'frontend/tests/smartPortfolio.test.mjs'
+      - '.github/workflows/smart-portfolio-preview.yml'
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test tests/smartPortfolio.test.mjs
+      - run: npm install --no-package-lock
+      - run: npm run build
