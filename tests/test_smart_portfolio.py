@@ -268,3 +268,24 @@ def test_full_and_startup_status_include_account_snapshot_time():
         fields = {k.value: v for k, v in zip(returned.keys, returned.values) if isinstance(k, ast.Constant)}
         assert isinstance(fields["accountSnapshotUpdatedAt"], ast.Name)
         assert fields["accountSnapshotUpdatedAt"].id == "account_snapshot_at"
+
+
+def test_independent_pool_cash_snapshot_uses_protected_cash_and_live_holdings():
+    from backend.smart_portfolio import read_pool_dashboard_snapshot
+    broker = Broker()
+    broker.positions = [position("MARA"), position("AMD"), position("BTCUSD", kind="crypto")]
+    def snapshot(value=Decimal("597.129")):
+        return read_pool_dashboard_snapshot(broker, PoolConfig(), 1, lambda account: value, lambda: Decimal(".8"))
+    result = snapshot()
+    assert result["ok"] and result["availableUsd"] == 597.12
+    assert result["openStockPositions"] == 2 and result["availableSlots"] == 3
+    assert result["positions"] == [{"symbol":"MARA","assetClass":"us_equity"},{"symbol":"AMD","assetClass":"us_equity"},{"symbol":"BTCUSD","assetClass":"crypto"}]
+    assert snapshot(Decimal("0"))["availableUsd"] == 0
+    assert not snapshot(Decimal("99999"))["ok"]
+    broker.open_orders = [{"id":"buy","symbol":"AMD"}]
+    assert snapshot()["availableSlots"] == 0
+    broker.positions.append(position("AMD"))
+    assert not snapshot()["ok"]
+    broker.positions = []
+    broker.account.trading_blocked = True
+    assert not snapshot()["ok"]

@@ -110,3 +110,14 @@ test("freshness is tied to the actual account snapshot, not a manual UI touch", 
   assert.equal(preview({ data: { ...data, accountSnapshotUpdatedAt: null, quickStatus: true, quickStatusUpdatedAt: timestamp } }).verified, true);
   assert.equal(preview({ data: { ...data, accountSnapshotUpdatedAt: null, quickStatusUpdatedAt: timestamp } }).verified, false);
 });
+
+
+test("independent broker cash stays usable even when the trading loop snapshot is stale", () => {
+  const independent = {ok:true, checkedAt:timestamp, availableUsd:702.17, usdToGbp:0.78, positions:[{symbol:"MARA", assetClass:"us_equity"}], openStockPositions:1, stockLimit:5, availableSlots:4};
+  const p = preview({data:{...data, statusCacheReady:false, accountSnapshotUpdatedAt:new Date(now-1800000).toISOString(), positions:[], smartPortfolioCashSnapshot:independent}});
+  assert.equal(p.verified,true); assert.equal(p.availableUsd,702.17); assert.equal(p.existingStockCount,1); assert.equal(p.availableSlots,4); assert.equal(p.targetUsd,56.16);
+  for (const snapshot of [null, {...independent, ok:false}, {...independent, checkedAt:new Date(now-301000).toISOString()}, {...independent, availableUsd:-1}, {...independent, positions:null}]) {
+    const bad = preview({data:{...data, smartPortfolioCashSnapshot:snapshot}});
+    assert.equal(bad.verified,false); assert.equal(bad.availableUsd,null);
+  }
+});
