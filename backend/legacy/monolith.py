@@ -8929,6 +8929,8 @@ def update_equity_curve(account):
 
 
 def build_status_payload(bot_name, scans):
+    # Timestamp the actual broker/account snapshot, not the HTTP request or a UI touch.
+    account_snapshot_at = datetime.now(UTC).isoformat()
     account = get_account()
     update_equity_curve(account)
     positions = get_all_positions()
@@ -8941,6 +8943,8 @@ def build_status_payload(bot_name, scans):
     return {
         "id": "rebuilt-sniper-live",
         "name": bot_name,
+        "accountSnapshotUpdatedAt": account_snapshot_at,
+        "quickStatusUpdatedAt": account_snapshot_at,
         "paperMode": PAPER,
         "botEnabled": bot_enabled,
         "manualOverride": manual_override,
@@ -10497,6 +10501,7 @@ def api_v2_evaluate_outcomes(request: Request, limit: int = 100):
 
 def _quick_live_status_payload() -> Dict[str, Any]:
     """Build a lightweight live status snapshot without running research/schema work."""
+    account_snapshot_at = datetime.now(UTC).isoformat()
     account = get_account()
     positions = get_all_positions()
     market_status = get_market_status_payload()
@@ -10531,7 +10536,8 @@ def _quick_live_status_payload() -> Dict[str, Any]:
         "universe": list(current_universe),
         "banking": banking_payload(),
         "quickStatus": True,
-        "quickStatusUpdatedAt": datetime.now(UTC).isoformat(),
+        "accountSnapshotUpdatedAt": account_snapshot_at,
+        "quickStatusUpdatedAt": account_snapshot_at,
     }
 
 

@@ -85,9 +85,10 @@ export function SmartPortfolioPanel({ data, plan, connected, authToken }: {
     </label>
     {enabled && <p className="muted">This slider changes the cash target, not the {settings.equityCapPct}% account-equity order ceiling. Actual orders may be much smaller. The scenario never allocates more than the available cash.</p>}
     <div className="actions">
-      {enabled && <button disabled={!dirty || saving} onClick={save}>{saving ? "Saving..." : "Apply live allocation"}</button>}
+      {enabled && <button disabled={!dirty || saving} onClick={save}>{saving ? "Saving..." : dirty ? "Apply live allocation" : "Allocation saved"}</button>}
       <button className="ghost" disabled={saving} onClick={load}>Refresh live settings</button>
     </div>
+    {enabled && !dirty && !message && <p className="muted">Current settings are already saved. Move the slider or change selected stocks to enable Apply.</p>}
     {message && <p className="notice gain">{message}</p>}
     {error && <p className="notice loss">{error}</p>}
     {!preview.verified && <p className="notice loss">Current account and protected cash snapshot unavailable. No funded estimate shown.</p>}

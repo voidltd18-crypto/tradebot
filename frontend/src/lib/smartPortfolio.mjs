@@ -29,7 +29,8 @@ export function smartPortfolioPreview({
   const cashUsd = number(account.cash);
   const rate = number(data.fx?.usdToGbp) ?? (cashGbp !== null && cashUsd > 0 ? cashGbp / cashUsd : null);
   const verified = connected && data.statusCacheReady === true
-    && fresh(data.quickStatusUpdatedAt, now) && figures.every(n => n !== null && n >= 0)
+    && fresh(data.accountSnapshotUpdatedAt ?? (data.quickStatus === true ? data.quickStatusUpdatedAt : null), now)
+    && figures.every(n => n !== null && n >= 0)
     && Array.isArray(data.positions);
   const cashCents = verified ? Math.floor(Math.min(...figures) * 100 + 1e-7) : null;
   const weightPct = Math.min(POOL_MAX_WEIGHT_PCT, Math.max(0.5, number(weight) ?? 2));

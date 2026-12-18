@@ -5,7 +5,7 @@ import { smartPortfolioPreview, POOL_STOCKS } from "../src/lib/smartPortfolio.mj
 const now = Date.parse("2026-12-18T15:00:00Z");
 const timestamp = new Date(now).toISOString();
 const data = {
-  statusCacheReady: true, quickStatusUpdatedAt: timestamp,
+  statusCacheReady: true, accountSnapshotUpdatedAt: timestamp,
   account: { cash: 740.28, buyingPower: 900 }, fx: { usdToGbp: 0.78 },
   banking: { profitVault: { workingCapitalUsd: 740.28 } },
   positions: [{ symbol: "MARA" }], market: { isOpen: true },
@@ -39,7 +39,8 @@ test("cash never exceeds broker cash, buying power or vault; zero is valid", () 
 
 test("negative, stale, malformed or disconnected snapshots have no funded scenario", () => {
   for (const d of [
-    { ...data, quickStatusUpdatedAt: new Date(now - 301000).toISOString() },
+    { ...data, accountSnapshotUpdatedAt: new Date(now - 301000).toISOString(), quickStatusUpdatedAt: timestamp },
+    { ...data, accountSnapshotUpdatedAt: null, quickStatusUpdatedAt: timestamp },
     { ...data, account: { cash: -1, buyingPower: 900 } },
     { ...data, positions: undefined },
     { ...data, positions: {} },
@@ -101,4 +102,11 @@ test("100% target is bounded by all available cash across multiple selected stoc
   const p = preview({ weight: 100 });
   assert.equal(p.rows.filter(row => row.targetUsd > 0).length, 1);
   assert.equal(p.weightPct, 100);
+});
+
+
+test("freshness is tied to the actual account snapshot, not a manual UI touch", () => {
+  assert.equal(preview({ data: { ...data, quickStatusUpdatedAt: undefined } }).verified, true);
+  assert.equal(preview({ data: { ...data, accountSnapshotUpdatedAt: null, quickStatus: true, quickStatusUpdatedAt: timestamp } }).verified, true);
+  assert.equal(preview({ data: { ...data, accountSnapshotUpdatedAt: null, quickStatusUpdatedAt: timestamp } }).verified, false);
 });

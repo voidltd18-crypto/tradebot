@@ -252,3 +252,19 @@ def test_live_settings_persist_and_validate_without_changing_cap(tmp_path):
     assert load_pool_config(env) == updated
     path.write_text("corrupt")
     assert load_pool_config(env).symbols == frozenset()
+
+
+def test_full_and_startup_status_include_account_snapshot_time():
+    import ast
+    from pathlib import Path
+    tree = ast.parse(Path("backend/legacy/monolith.py").read_text())
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    for name in ("build_status_payload", "_quick_live_status_payload"):
+        function = functions[name]
+        snapshot_at = next(node for node in function.body if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "account_snapshot_at" for t in node.targets))
+        account = next(node for node in function.body if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "account" for t in node.targets))
+        assert snapshot_at.lineno < account.lineno
+        returned = next(node.value for node in function.body if isinstance(node, ast.Return))
+        fields = {k.value: v for k, v in zip(returned.keys, returned.values) if isinstance(k, ast.Constant)}
+        assert isinstance(fields["accountSnapshotUpdatedAt"], ast.Name)
+        assert fields["accountSnapshotUpdatedAt"].id == "account_snapshot_at"
