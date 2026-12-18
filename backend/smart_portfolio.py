@@ -13,7 +13,8 @@ from pathlib import Path
 
 from backend.stock_broker_state import stock_account, verify_entry_slot
 
-POOL_SYMBOLS = frozenset(("META", "AMZN", "GOOGL", "NVDA", "AMD"))
+LEGACY_POOL_SYMBOLS = frozenset(("META", "AMZN", "GOOGL", "NVDA", "AMD"))
+POOL_SYMBOLS = LEGACY_POOL_SYMBOLS | frozenset(("AAPL", "AVGO", "MARA", "SPCX", "TSLA"))
 DEFAULT_WEIGHT_PCT = Decimal("2")
 MAX_WEIGHT_PCT = Decimal("100")
 CENT = Decimal("0.01")
@@ -58,6 +59,10 @@ def load_pool_config(environ=None):
     try:
         with path.open(encoding="utf-8") as source:
             saved = json.load(source)
+        if isinstance(saved, dict) and "version" not in saved:
+            symbols = saved.get("symbols")
+            if isinstance(symbols, list) and sorted(symbols, key=str) == sorted(LEGACY_POOL_SYMBOLS):
+                saved = {**saved, "symbols": sorted(POOL_SYMBOLS)}
         return config_from_settings(config, saved)
     except FileNotFoundError:
         return config
@@ -88,7 +93,7 @@ def save_pool_settings(config, payload, path=None):
     from tempfile import NamedTemporaryFile
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
         temporary = handle.name
-        json.dump({"weightPct": float(updated.weight_pct), "symbols": sorted(updated.symbols)}, handle)
+        json.dump({"version": 1, "weightPct": float(updated.weight_pct), "symbols": sorted(updated.symbols)}, handle)
         handle.flush()
         os.fsync(handle.fileno())
     try:
