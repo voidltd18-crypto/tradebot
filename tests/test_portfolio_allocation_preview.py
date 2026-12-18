@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 import json
 import math
 import os
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -16,7 +17,7 @@ def preview_fixture():
     names = {
         "calculate_confidence", "sniper_passes", "pick_money_mode_stocks",
         "v17_live_entry_gate_pipeline", "_stock_gate_audit", "build_v16_portfolio_plan",
-        "portfolio_quote_is_current", "_portfolio_without_current_allocations", "api_v16_portfolio_status",
+        "portfolio_quote_is_current", "_portfolio_without_current_allocations", "_cached_pool_portfolio_status", "api_v16_portfolio_status",
     }
     nodes = [node for node in ast.parse(source.read_text()).body
              if isinstance(node, ast.FunctionDef) and node.name in names]
@@ -46,6 +47,7 @@ def preview_fixture():
         SNIPER_MAX_PULLBACK=.04, PREFER_SPREAD_UNDER=.005, MAX_SPREAD=.01,
         memory_multiplier=lambda symbol: 1, get_all_positions=lambda: [], CHECK_INTERVAL=30,
         _v16_load_portfolio_plan=lambda: {}, latest_scans=[],
+        _STATUS_LOCK=threading.RLock(), _stock_scan_snapshot=None, _dashboard_pool_cash_snapshot=None,
     )
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), scope)
     return scope

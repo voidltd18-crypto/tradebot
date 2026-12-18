@@ -216,18 +216,24 @@ def test_actual_planner_limits_one_new_buy_even_with_full_buy_legacy_flags():
     scan = dict(confidence=.9, quality_score=.12, spread=.0015, short_momentum=.01,
         pullback=.01, ready_to_buy=True, quoteTimestamp=datetime.now(UTC).isoformat())
     scope["latest_scans"] = [dict(scan, symbol="META"), dict(scan, symbol="AMZN")]
-    plan = scope["api_v16_portfolio_status"](None)
+    def plan_from_live_gates():
+        decisions = {}
+        eligible = scope["v17_live_entry_gate_pipeline"](
+            scope["latest_scans"], persist_decisions=False, log_rejections=False, scan_decisions=decisions)
+        return scope["build_v16_portfolio_plan"](eligible, manual=False, scan_decisions=list(decisions.values()))["plan"]
+
+    plan = plan_from_live_gates()
     assert plan["status"] == "READY"
     assert plan["smartPortfolioEnabled"] is True
     assert len(plan["allocations"]) == 1
     assert plan["allocations"][0]["notionalUsd"] == 3.69
     scope["SMART_PORTFOLIO"] = PoolConfig(weight_pct=Decimal("100"))
-    assert scope["api_v16_portfolio_status"](None)["allocations"][0]["notionalUsd"] == 3.69
+    assert plan_from_live_gates()["allocations"][0]["notionalUsd"] == 3.69
     scope["SMART_PORTFOLIO"] = PoolConfig(equity_cap=Decimal(".02"), weight_pct=Decimal("1"))
-    plan = scope["api_v16_portfolio_status"](None)
+    plan = plan_from_live_gates()
     assert plan["allocations"][0]["notionalUsd"] == 6.0
     scope["smart_portfolio_available_cash"] = lambda _: Decimal("0")
-    plan = scope["api_v16_portfolio_status"](None)
+    plan = plan_from_live_gates()
     assert plan["allocations"] == []
 
 
@@ -289,3 +295,67 @@ def test_independent_pool_cash_snapshot_uses_protected_cash_and_live_holdings():
     broker.positions = []
     broker.account.trading_blocked = True
     assert not snapshot()["ok"]
+
+
+def test_pool_dashboard_reads_published_plan_without_repeating_broker_gates():
+    from test_portfolio_allocation_preview import preview_fixture
+    from datetime import UTC, timedelta
+    scope = preview_fixture()
+    pool = PoolConfig()
+    now = datetime.now(UTC).isoformat()
+    plan = {"status": "READY", "createdAt": now, "smartPortfolioEnabled": True,
+            "poolTargetWeightPct": float(pool.weight_pct), "poolSymbols": sorted(pool.symbols),
+            "poolEquityCapPct": float(pool.equity_cap * 100),
+            "allocations": [{"symbol": "META", "quoteTimestamp": now}], "deployableUsd": 3.69}
+    scope.update(SMART_PORTFOLIO=pool, _v16_load_portfolio_plan=lambda: plan,
+        _stock_scan_snapshot={"completedAt": now, "scannedCount": 10, "evaluationComplete": True},
+        _dashboard_pool_cash_snapshot={"ok": True, "checkedAt": now,
+            "positions": [{"symbol": "MARA", "assetClass": "us_equity"}],
+            "openStockPositions": 1, "availableSlots": 4, "stockLimit": pool.stock_limit})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Portfolio status must never perform broker or planner work")
+
+    for name in ("v17_live_entry_gate_pipeline", "build_v16_portfolio_plan",
+                 "get_all_positions", "ai_position_capacity_payload"):
+        scope[name] = forbidden
+    endpoint = scope["api_v16_portfolio_status"]
+    cached = endpoint(None)
+    assert cached["allocations"] == plan["allocations"]
+    assert cached["source"] == "cache_only_live_cycle"
+    assert cached["capacity"]["availableSlots"] == 4
+    scope["_stock_scan_snapshot"]["evaluationComplete"] = False
+    assert endpoint(None)["allocations"] == []
+    scope["_stock_scan_snapshot"]["evaluationComplete"] = True
+    scope["SMART_PORTFOLIO"] = PoolConfig(weight_pct=Decimal("3"))
+    assert endpoint(None)["allocations"] == []
+    scope["SMART_PORTFOLIO"] = pool
+    stale = (datetime.now(UTC) - timedelta(seconds=301)).isoformat()
+    scope["_stock_scan_snapshot"]["completedAt"] = stale
+    assert endpoint(None)["allocations"] == []
+    scope["_stock_scan_snapshot"]["completedAt"] = now
+    scope["_dashboard_pool_cash_snapshot"]["checkedAt"] = stale
+    assert endpoint(None)["capacity"]["availableSlots"] is None
+
+
+def test_pool_cycle_status_queues_latest_snapshot_and_legacy_stays_synchronous():
+    import ast
+    import threading
+    from pathlib import Path
+    source = Path(__file__).resolve().parents[1] / "backend/legacy/monolith.py"
+    node = next(n for n in ast.parse(source.read_text()).body
+                if isinstance(n, ast.FunctionDef) and n.name == "publish_trade_cycle_status")
+    updates = []
+    scope = dict(SMART_PORTFOLIO=PoolConfig(), BOT_NAME="fixture",
+        _pool_full_status_lock=threading.Lock(), _pool_full_status_event=threading.Event(),
+        update_status=lambda name, scans: updates.append(scans))
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), scope)
+    publish = scope["publish_trade_cycle_status"]
+    publish([{"symbol": "META"}])
+    publish([{"symbol": "AMD"}])
+    assert not updates
+    assert scope["_pool_full_status_event"].is_set()
+    assert scope["_pool_full_status_scans"] == [{"symbol": "AMD"}]
+    scope["SMART_PORTFOLIO"] = None
+    publish([{"symbol": "AMZN"}])
+    assert updates == [[{"symbol": "AMZN"}]]

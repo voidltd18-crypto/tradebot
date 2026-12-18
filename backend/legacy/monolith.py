@@ -593,6 +593,9 @@ latest_status: Dict[str, Any] = {}
 _STATUS_LOCK = threading.RLock()
 _dashboard_market_snapshot = None
 _dashboard_pool_cash_snapshot = None
+_pool_full_status_event = threading.Event()
+_pool_full_status_lock = threading.Lock()
+_pool_full_status_scans = []
 _stock_scan_snapshot = None
 latest_scans: List[Dict[str, Any]] = []
 v174_final_gate_last_event: Dict[str, Any] = {}
@@ -6025,6 +6028,7 @@ def build_v16_portfolio_plan(picks: List[Dict[str, Any]], manual: bool = False, 
         "deployableGbp": round(money_gbp(allocated), 2),
         "smartPortfolioEnabled": pool is not None,
         "poolTargetWeightPct": float(pool.weight_pct) if pool is not None else None,
+        "poolSymbols": sorted(pool.symbols) if pool is not None else None,
         "poolEquityCapPct": float(pool.equity_cap * 100) if pool is not None else None,
         "allocationMethod": ("Smart Portfolio: one qualified new stock per cycle; configured fraction of protected free cash, further restricted by the approved equity cap" if pool is not None else "score-weighted; stronger qualified candidates receive more capital; cash remains only when breadth/quality is insufficient or safety caps apply"),
         "allocations": [{k: v for k, v in row.items() if k != "scan"} for row in allocations],
@@ -6086,9 +6090,48 @@ def _portfolio_without_current_allocations(payload, status):
     }
 
 
+def _cached_pool_portfolio_status(pool, payload):
+    """Dashboard-only reader: never rerun live gates, broker reads, or the planner."""
+    with _STATUS_LOCK:
+        scan = _stock_scan_snapshot
+        cash = _dashboard_pool_cash_snapshot
+    payload = dict(payload)
+    fresh_plan = (isinstance(scan, dict) and portfolio_quote_is_current(scan.get("completedAt"))
+        and scan.get("evaluationComplete") is True
+        and portfolio_quote_is_current(payload.get("createdAt"))
+        and payload["createdAt"] >= scan["completedAt"]
+        and payload.get("smartPortfolioEnabled") is True
+        and payload.get("poolTargetWeightPct") == float(pool.weight_pct)
+        and payload.get("poolSymbols") == sorted(pool.symbols)
+        and payload.get("poolEquityCapPct") == float(pool.equity_cap * 100)
+        and not payload.get("manual")
+        and all(portfolio_quote_is_current(row.get("quoteTimestamp")) for row in payload.get("allocations", [])))
+    if not fresh_plan:
+        status = "WAITING_FOR_PLAN" if not payload.get("createdAt") else "STALE_PREVIEW"
+        payload = _portfolio_without_current_allocations(payload, status)
+    payload.setdefault("enabled", AI_PORTFOLIO_MANAGER_ENABLED)
+    payload.setdefault("version", AI_PORTFOLIO_MANAGER_VERSION)
+    payload["source"] = "cache_only_live_cycle"
+    payload["latestScanCount"] = scan.get("scannedCount", 0) if isinstance(scan, dict) else 0
+    verified = isinstance(cash, dict) and cash.get("ok") is True and portfolio_quote_is_current(cash.get("checkedAt"))
+    payload["openPositions"] = len(cash.get("positions", [])) if verified else None
+    stock_count = cash.get("openStockPositions") if verified else None
+    payload["capacity"] = {"stockPositionLimit": pool.stock_limit,
+        "configuredMaxPositions": pool.stock_limit, "effectiveMaxPositions": pool.stock_limit,
+        "hardSafetyCap": pool.stock_limit, "openPositions": stock_count,
+        "openStockPositions": stock_count,
+        "structuralAvailableSlots": max(0, pool.stock_limit - stock_count) if isinstance(stock_count, int) else None,
+        "availableSlots": cash.get("availableSlots") if verified and cash.get("stockLimit") == pool.stock_limit else None,
+        "reason": "Read-only broker cash snapshot; live capacity is rechecked before orders."}
+    return payload
+
+
 @app.get("/v16/portfolio/status")
 def api_v16_portfolio_status(request: Request):
     verify_api_key(request)
+    pool = globals().get("SMART_PORTFOLIO")
+    if pool is not None:
+        return _cached_pool_portfolio_status(pool, _v16_load_portfolio_plan())
 
     # V16.2 live portfolio publishing fix:
     # The old endpoint only loaded the last JSON file. If no buy cycle had run,
@@ -9136,6 +9179,40 @@ def update_status(bot_name, scans):
         latest_status.update(payload)
 
 
+def publish_trade_cycle_status(scans):
+    """Pool execution must not wait for analytics/report dashboard construction."""
+    global _pool_full_status_scans
+    if globals().get("SMART_PORTFOLIO") is None:
+        update_status(BOT_NAME, scans)
+        return
+    with _pool_full_status_lock:
+        _pool_full_status_scans = [dict(scan) for scan in scans]
+        _pool_full_status_event.set()
+
+
+def refresh_pool_dashboard_status():
+    """One coalescing dashboard worker; no trading-loop lock or order submissions."""
+    while True:
+        _pool_full_status_event.wait()
+        with _pool_full_status_lock:
+            scans = _pool_full_status_scans
+            _pool_full_status_event.clear()
+        started = time.monotonic()
+        try:
+            update_status(BOT_NAME, scans)
+            print(f"SMART PORTFOLIO DASHBOARD REFRESH | seconds={time.monotonic() - started:.1f}", flush=True)
+        except Exception as exc:
+            print(f"SMART PORTFOLIO DASHBOARD REFRESH ERROR | {type(exc).__name__}", flush=True)
+        # Coalesce the latest requested snapshot instead of spawning overlapping jobs.
+        time.sleep(60)
+
+
+def pool_cycle_phase(name, started):
+    now = time.monotonic()
+    if globals().get("SMART_PORTFOLIO") is not None:
+        print(f"SMART PORTFOLIO CYCLE PHASE | {name} seconds={now - started:.1f}", flush=True)
+    return now
+
 
 # ============================================================
 # STRATEGY STRICTNESS / LIVE GATE SETTINGS
@@ -11717,7 +11794,8 @@ def run_bot_loop():
     restored_at_boot = restore_today_sell_locks_from_db()
     if restored_at_boot:
         print(f"V17.0.11 STARTUP LOCK GUARD | restored={len(restored_at_boot)} symbols={','.join(restored_at_boot)}")
-    refresh_universe_if_needed(force=True)
+    if globals().get("SMART_PORTFOLIO") is None:
+        refresh_universe_if_needed(force=True)
     try:
         sync_recent_filled_orders_to_reports(force=True)
         # The Alpaca sync may import a SELL that was not yet present locally when
@@ -11730,39 +11808,48 @@ def run_bot_loop():
             profit_vault_seed_existing_surplus()
     except Exception as e:
         print(f"V17.6.2 PROFIT VAULT STARTUP SEED ERROR: {e}")
-    update_status(BOT_NAME, [])
+    publish_trade_cycle_status([])
 
     while True:
         _cycle_started = _cycle_monitor_start("bot")
+        phase_started = _cycle_started
         try:
             with bot_lock:
                 reset_daily_flags_if_needed()
                 cleanup_temp_blacklist()
-                try:
-                    refresh_dynamic_market_candidates_if_needed()
-                except Exception as e:
-                    print(f"DYNAMIC SCANNER LOOP ERROR: {e}")
-                refresh_universe_if_needed()
-                try:
-                    refresh_adaptive_universe_if_needed()
-                except Exception as e:
-                    print(f"V17.5 ADAPTIVE UNIVERSE LOOP ERROR: {e}")
+                # The active pool has an explicitly chosen, fixed stock universe.
+                # Discovery cannot make an unselected symbol eligible; keep it out
+                # of the live critical path. Legacy mode keeps its original work.
+                if globals().get("SMART_PORTFOLIO") is None:
+                    try:
+                        refresh_dynamic_market_candidates_if_needed()
+                    except Exception as e:
+                        print(f"DYNAMIC SCANNER LOOP ERROR: {e}")
+                    refresh_universe_if_needed()
+                    try:
+                        refresh_adaptive_universe_if_needed()
+                    except Exception as e:
+                        print(f"V17.5 ADAPTIVE UNIVERSE LOOP ERROR: {e}")
+                phase_started = pool_cycle_phase("daily_and_universe", phase_started)
                 try:
                     recover_exits(db_connect, trading_client, register_pending_sell_order)
                     sync_recent_filled_orders_to_reports()
                 except Exception as e:
                     print(f"AUTO REPORT LOOP SYNC ERROR: {e}")
+                phase_started = pool_cycle_phase("exit_recovery_and_fill_sync", phase_started)
                 market_state = get_effective_market_status_payload()
-                try:
-                    record_trade_replay_snapshot(bool(market_state.get("isOpen")))
-                except Exception as e:
-                    print(f"V17.1 TRADE REPLAY LOOP ERROR: {e}")
+                # The dedicated replay worker already records at its own cadence.
+                if globals().get("SMART_PORTFOLIO") is None:
+                    try:
+                        record_trade_replay_snapshot(bool(market_state.get("isOpen")))
+                    except Exception as e:
+                        print(f"V17.1 TRADE REPLAY LOOP ERROR: {e}")
 
                 if not market_state.get("isOpen"):
                     with _STATUS_LOCK:
                         _stock_scan_snapshot = None
                     print("Market closed. Waiting...")
-                    update_status(BOT_NAME, latest_scans)
+                    publish_trade_cycle_status(latest_scans)
                     _cycle_monitor_finish("bot", _cycle_started, True)
                     _release_transient_memory("bot-cycle-market-closed")
                     time.sleep(CHECK_INTERVAL)
@@ -11770,10 +11857,11 @@ def run_bot_loop():
 
                 # V17.0.11: preserve every daily lock but keep the scanner productive
                 # by replacing locked scan slots with fresh unlocked candidates.
-                try:
-                    replenish_locked_universe_if_needed()
-                except Exception as e:
-                    print(f"V17.0.11 LOCKED UNIVERSE REPLACEMENT ERROR: {e}")
+                if globals().get("SMART_PORTFOLIO") is None:
+                    try:
+                        replenish_locked_universe_if_needed()
+                    except Exception as e:
+                        print(f"V17.0.11 LOCKED UNIVERSE REPLACEMENT ERROR: {e}")
 
                 if not AI_RESEARCH_CLOSED_MARKET_ONLY:
                     try:
@@ -11781,6 +11869,7 @@ def run_bot_loop():
                     except Exception as e:
                         print(f"V2 OUTCOME LOOP ERROR: {e}")
 
+                phase_started = pool_cycle_phase("market_and_research", phase_started)
                 scans = []
                 scan_started_at = datetime.now(UTC)
                 scan_decisions = {}
@@ -11805,6 +11894,7 @@ def run_bot_loop():
                             "reason": str(e) if isinstance(e, BrokerStateUnverified) else "Market data scan failed.",
                         }
 
+                phase_started = pool_cycle_phase("fresh_quotes", phase_started)
                 latest_scans.clear()
                 latest_scans.extend(scans)
 
@@ -11812,6 +11902,7 @@ def run_bot_loop():
                 gate_eligible, snapshot = evaluate_stock_scan(scans, scan_order, scan_decisions, scan_started_at)
                 with _STATUS_LOCK:
                     _stock_scan_snapshot = snapshot
+                phase_started = pool_cycle_phase("entry_gate_monitor", phase_started)
 
                 if AI_PORTFOLIO_MANAGER_ENABLED and gate_eligible is not None:
                     try:
@@ -11819,8 +11910,10 @@ def run_bot_loop():
                     except Exception as portfolio_error:
                         print(f"V17.0.15 PORTFOLIO AUTO-PUBLISH ERROR: {portfolio_error}")
 
+                phase_started = pool_cycle_phase("publish_plan", phase_started)
                 if bot_enabled and not emergency_stop:
                     manage_money_mode_positions()
+                    phase_started = pool_cycle_phase("manage_existing_positions", phase_started)
                     if PROFIT_MODE_ENABLED and ROTATION_MODE_ENABLED and not LIVE_STOCK_TRIAL:
                         rr = maybe_rotate_weakest_into_best(scans)
                         if rr:
@@ -11829,9 +11922,11 @@ def run_bot_loop():
                         result = money_mode_buy(scans, manual=False)
                         if result:
                             print(result)
-                update_status(BOT_NAME, scans)
+                phase_started = pool_cycle_phase("live_entry_decisions", phase_started)
+                publish_trade_cycle_status(scans)
 
             _cycle_monitor_finish("bot", _cycle_started, True)
+            pool_cycle_phase("cycle_total", _cycle_started)
             # The status/analytics/scanner cycle creates large temporary Python
             # objects. Return freed arenas before the next live cycle instead
             # of letting RSS accumulate against Render's 512 MiB ceiling.
@@ -11874,6 +11969,7 @@ def startup_event():
         threading.Thread(target=refresh_dashboard_market_clock, daemon=True, name="dashboard-market-clock").start()
         if globals().get("SMART_PORTFOLIO") is not None:
             threading.Thread(target=refresh_dashboard_pool_cash, daemon=True, name="dashboard-pool-cash").start()
+            threading.Thread(target=refresh_pool_dashboard_status, daemon=True, name="dashboard-pool-status").start()
         threading.Thread(target=run_bot_loop, daemon=True).start()
     if TRADE_REPLAY_ENABLED and not trade_replay_thread_started:
         trade_replay_thread_started = True
