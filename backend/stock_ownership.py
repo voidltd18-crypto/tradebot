@@ -129,20 +129,29 @@ def _resolved_buy(broker, symbol, intent):
                        "fills": list(fills.items())}, default=str)
 
 
-def reserve_stock_purchase(connect, broker, symbol, notional, account_id, *, check_capacity=None):
+def reserve_stock_purchase(connect, broker, symbol, notional, account_id, *, check_capacity=None, allow_verified_holdings=False):
     """Commit a unique client ID before submission and archive resolved intents."""
+    if allow_verified_holdings and check_capacity is None:
+        raise ValueError("BUY BLOCKED | Smart Portfolio requires verified capacity")
     with closing(connect()) as conn:
         intent = _intent(conn, symbol)
         others = conn.execute("SELECT symbol, account_id, client_order_id, notional, created_at "
                               "FROM stock_ownership_intents WHERE symbol != ? ORDER BY symbol", (symbol,)).fetchall()
     resolved = []
     if check_capacity is not None:
-        # Production has one autonomous stock slot. Reclaim it only from a proven flat lifecycle.
+        # The original single-slot mode still requires each prior intent to be flat.
+        # Opt-in multi-stock mode admits only separately verified existing bot holdings.
         if not check_capacity():
             raise ValueError("BUY BLOCKED | no verified stock capacity")
         for other_symbol, *prior in others:
-            if prior[0] != str(account_id) or not _flat_and_clear(broker, other_symbol, account_id):
-                raise ValueError("BUY BLOCKED | another stock intent occupies the slot")
+            if prior[0] != str(account_id):
+                raise ValueError("BUY BLOCKED | another stock intent belongs to a different account")
+            if allow_verified_holdings:
+                held = verified_stock_holding(connect, broker, other_symbol)
+                if held is not None and held[1] == prior[1]:
+                    continue
+            if not _flat_and_clear(broker, other_symbol, account_id):
+                raise ValueError("BUY BLOCKED | another stock intent occupies the slot or is unverified")
             proof = _resolved_buy(broker, other_symbol, prior)
             if not proof or not _flat_and_clear(broker, other_symbol, account_id):
                 raise ValueError("BUY BLOCKED | another stock intent is unresolved")
@@ -159,6 +168,8 @@ def reserve_stock_purchase(connect, broker, symbol, notional, account_id, *, che
         if evidence is None or not _flat_and_clear(broker, symbol, account_id):
             raise ValueError("BUY BLOCKED | previous stock intent is unresolved")
 
+    if allow_verified_holdings and not check_capacity():
+        raise ValueError("BUY BLOCKED | stock capacity changed during reconciliation")
     client_id = "tradebot-stock-" + uuid4().hex
     created = datetime.now(timezone.utc).isoformat()
     with closing(connect()) as conn, conn:

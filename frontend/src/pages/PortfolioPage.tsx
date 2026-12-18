@@ -23,7 +23,7 @@ export function PortfolioPage({ authToken, data, connected }: { authToken: strin
   const rows = Array.isArray(plan?.allocations) ? plan.allocations : [];
   const rejected = Array.isArray(plan?.entryGateAudit?.decisions) ? plan.entryGateAudit.decisions : [];
   return <main className="grid two">
-    <SmartPortfolioPanel data={data} plan={error ? {} : plan} connected={connected} />
+    <SmartPortfolioPanel data={data} plan={error ? {} : plan} connected={connected} authToken={authToken} />
     <Card title="AI Portfolio Brain" wide>
       <div className="actions"><button onClick={load} disabled={loading}>{loading ? "Loading..." : "Refresh Plan"}</button></div>
       {error && <p className="notice loss">{error}</p>}

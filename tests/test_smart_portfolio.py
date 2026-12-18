@@ -1,0 +1,243 @@
+"""Smart Portfolio safety contract (synthetic broker only, no network or orders)."""
+from datetime import datetime, timezone
+from decimal import Decimal
+from types import SimpleNamespace
+import json
+import sqlite3
+
+import pytest
+
+from backend.smart_portfolio import (
+    PoolConfig, load_pool_config, pool_capacity, pool_target_notional, protected_pool_cash,
+    verified_vault_reserve, verify_pool_entry_asset_and_session, save_pool_settings,
+)
+from backend.stock_buy_risk import cap_stock_buy_notional
+from backend.stock_ownership import init_stock_ownership, reserve_stock_purchase, verified_stock_quantity
+
+
+def position(symbol, qty="1", kind="us_equity"):
+    return SimpleNamespace(symbol=symbol, asset_class=kind, qty=qty, market_value="0.001")
+
+
+class Broker:
+    def __init__(self):
+        self.account = SimpleNamespace(id="account", status="ACTIVE", trading_blocked=False,
+            account_blocked=False, trade_suspended_by_user=False, equity="740.28", cash="700",
+            buying_power="1200")
+        self.positions = []
+        self.open_orders = []
+        self.orders = {}
+        self.fills = []
+        self.asset = SimpleNamespace(asset_class="us_equity", status="active", tradable=True, fractionable=True)
+        self.is_open = True
+
+    def get_account(self):
+        return self.account
+
+    def get_all_positions(self):
+        return self.positions
+
+    def get(self, path, data):
+        if path == "/orders":
+            return [o for o in self.open_orders if not data.get("symbols") or o["symbol"] == data["symbols"]]
+        return self.fills
+
+    def get_order_by_client_id(self, cid):
+        return self.orders[cid]
+
+    def get_asset(self, symbol):
+        return self.asset
+
+    def get_clock(self):
+        return SimpleNamespace(is_open=self.is_open)
+
+    def record_fill(self, symbol, client_id, amount):
+        order = SimpleNamespace(client_order_id=client_id, id=client_id + "-broker", symbol=symbol,
+            side="buy", status="filled", notional=str(amount), filled_qty="1",
+            created_at=datetime.now(timezone.utc))
+        self.orders[client_id] = order
+        self.positions.append(position(symbol))
+        self.fills.append(dict(id=order.id, activity_type="FILL", order_id=order.id,
+            symbol=symbol, side="buy", qty="1", cum_qty="1",
+            transaction_time=datetime.now(timezone.utc).isoformat()))
+
+
+def test_pool_is_explicit_opt_in_and_bounded():
+    assert load_pool_config({}) is None
+    assert load_pool_config({"TRADEBOT_SMART_PORTFOLIO_ENABLED": "false"}) is None
+    assert load_pool_config({"TRADEBOT_SMART_PORTFOLIO_ENABLED": "true"}).stock_limit == 5
+    with pytest.raises(ValueError):
+        load_pool_config({"TRADEBOT_SMART_PORTFOLIO_ENABLED": "true", "TRADEBOT_SMART_PORTFOLIO_STOCK_LIMIT": "99"})
+
+
+def test_pool_cash_preserves_vault_and_prevents_margin_and_risk_override(tmp_path):
+    broker = Broker()
+    path = tmp_path / "vault.json"
+    with pytest.raises(FileNotFoundError):
+        verified_vault_reserve(path, ".80")
+    path.write_text(json.dumps({"enabled": True, "bankedProfitGbp": 80}))
+    reserve = verified_vault_reserve(path, ".8")
+    assert reserve == Decimal(100)
+    cash = protected_pool_cash(broker.account, reserve, 2)
+    assert cash == Decimal(598)
+    assert pool_target_notional(cash) == 11.96
+    assert pool_target_notional(cash, 2) == 2
+    assert pool_target_notional(cash, weight_pct=1) == 5.98
+    # The existing 0.5%-equity risk cap remains the final tighter order limit.
+    assert cap_stock_buy_notional(requested=pool_target_notional(cash), equity=broker.account.equity,
+        cash=broker.account.cash, buying_power=broker.account.buying_power, stop_distance_pct=10, minimum_order=1) == 3.69
+    assert cap_stock_buy_notional(requested=pool_target_notional(cash), equity=broker.account.equity,
+        cash=broker.account.cash, buying_power=broker.account.buying_power, stop_distance_pct=10,
+        minimum_order=1, max_equity_fraction=Decimal(".02")) == 11.96
+    path.write_text(json.dumps({"enabled": False, "bankedProfitGbp": 80}))
+    with pytest.raises(ValueError):
+        verified_vault_reserve(path, ".8")
+    with pytest.raises(ValueError):
+        protected_pool_cash(broker.account, "NaN", 2)
+
+
+def test_capacity_counts_every_stock_including_mara_and_manual_dust():
+    broker = Broker()
+    broker.positions = [position("MARA"), position("MSFT"), position("XRPUSD", kind="crypto")]
+    p = pool_capacity(broker, PoolConfig(5), 1)
+    assert p["openStockPositions"] == 2 and p["openCryptoPositions"] == 1
+    assert p["availableSlots"] == 3
+    broker.positions += [position("META"), position("AMZN"), position("AMD")]
+    assert pool_capacity(broker, PoolConfig(5), 1)["availableSlots"] == 0
+    with pytest.raises(ValueError):
+        PoolConfig(6)
+
+
+@pytest.mark.parametrize("bad", ["pending", "duplicate", "unknown", "short", "blocked", "no_cash"])
+def test_capacity_fails_closed(bad):
+    broker = Broker()
+    if bad == "pending":
+        broker.open_orders = [{"symbol": "MARA", "id": "pending"}]
+    elif bad == "duplicate":
+        broker.positions = [position("AMD"), position("AMD")]
+    elif bad == "unknown":
+        broker.positions = [position("OTHER", kind="unknown")]
+    elif bad == "short":
+        broker.positions = [position("MARA", qty="-1")]
+    elif bad == "blocked":
+        broker.account.trading_blocked = True
+    elif bad == "no_cash":
+        broker.account.cash = "0"
+    assert pool_capacity(broker, PoolConfig(5), 1)["availableSlots"] == 0
+
+
+def test_broker_asset_and_session_must_be_verified():
+    broker = Broker()
+    verify_pool_entry_asset_and_session(broker, "META", PoolConfig())
+    for symbol in ("MARA", "MSFT"):
+        with pytest.raises(ValueError):
+            verify_pool_entry_asset_and_session(broker, symbol, PoolConfig())
+    broker.asset.fractionable = False
+    with pytest.raises(ValueError):
+        verify_pool_entry_asset_and_session(broker, "META", PoolConfig())
+    broker.asset.fractionable = True
+    broker.is_open = False
+    with pytest.raises(ValueError):
+        verify_pool_entry_asset_and_session(broker, "META", PoolConfig())
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    path = tmp_path / "stock.db"
+    def connect():
+        return sqlite3.connect(path)
+    with connect() as conn:
+        init_stock_ownership(conn)
+    return connect
+
+
+def test_new_pool_stock_can_coexist_with_exact_verified_mara(ledger):
+    broker = Broker()
+    first = reserve_stock_purchase(ledger, broker, "MARA", 3, "account", check_capacity=lambda: True)
+    broker.record_fill("MARA", first, 3)
+    assert verified_stock_quantity(ledger, broker, "MARA") == 1
+    # The original mode continues to deny the second purchase.
+    with pytest.raises(ValueError):
+        reserve_stock_purchase(ledger, broker, "META", 3, "account", check_capacity=lambda: True)
+    second = reserve_stock_purchase(ledger, broker, "META", 3, "account",
+        check_capacity=lambda: True, allow_verified_holdings=True)
+    broker.record_fill("META", second, 3)
+    assert verified_stock_quantity(ledger, broker, "MARA") == 1
+    assert verified_stock_quantity(ledger, broker, "META") == 1
+    # Duplicate purchase of the same held symbol always fails.
+    with pytest.raises(ValueError):
+        reserve_stock_purchase(ledger, broker, "META", 3, "account",
+            check_capacity=lambda: True, allow_verified_holdings=True)
+    # Manual unrelated holdings never acquire an ownership intent.
+    broker.positions.append(position("AMZN"))
+    assert verified_stock_quantity(ledger, broker, "AMZN") is None
+
+
+def test_unknown_prior_intent_or_manual_change_blocks_new_buy(ledger):
+    broker = Broker()
+    cid = reserve_stock_purchase(ledger, broker, "MARA", 3, "account",
+        check_capacity=lambda: True, allow_verified_holdings=True)
+    with pytest.raises((KeyError, ValueError)):
+        reserve_stock_purchase(ledger, broker, "META", 3, "account",
+            check_capacity=lambda: True, allow_verified_holdings=True)
+    broker.record_fill("MARA", cid, 3)
+    broker.positions[0].qty = "2"
+    with pytest.raises(ValueError):
+        reserve_stock_purchase(ledger, broker, "META", 3, "account",
+            check_capacity=lambda: True, allow_verified_holdings=True)
+    assert verified_stock_quantity(ledger, broker, "MARA") is None
+
+
+def test_reservation_rechecks_capacity_and_rejects_without_guard(ledger):
+    broker = Broker()
+    with pytest.raises(ValueError):
+        reserve_stock_purchase(ledger, broker, "AMD", 3, "account", allow_verified_holdings=True)
+    results = iter([True, False])
+    with pytest.raises(ValueError):
+        reserve_stock_purchase(ledger, broker, "AMD", 3, "account",
+            check_capacity=lambda: next(results), allow_verified_holdings=True)
+    with ledger() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM stock_ownership_intents").fetchone()[0] == 0
+
+
+def test_actual_planner_limits_one_new_buy_even_with_full_buy_legacy_flags():
+    from test_portfolio_allocation_preview import preview_fixture
+    from datetime import UTC
+    scope = preview_fixture()
+    account = Broker().account
+    scope.update(SMART_PORTFOLIO=PoolConfig(), stock_account=lambda broker: account, trading_client=object(),
+        pool_target_notional=pool_target_notional, smart_portfolio_available_cash=lambda _: Decimal("600"),
+        ai_position_capacity_payload=lambda: {"structuralAvailableSlots": 4, "availableSlots": 4},
+        AI_PORTFOLIO_MAX_ORDERS_PER_CYCLE=5)
+    scan = dict(confidence=.9, quality_score=.12, spread=.0015, short_momentum=.01,
+        pullback=.01, ready_to_buy=True, quoteTimestamp=datetime.now(UTC).isoformat())
+    scope["latest_scans"] = [dict(scan, symbol="META"), dict(scan, symbol="AMZN")]
+    plan = scope["api_v16_portfolio_status"](None)
+    assert plan["status"] == "READY"
+    assert plan["smartPortfolioEnabled"] is True
+    assert len(plan["allocations"]) == 1
+    assert plan["allocations"][0]["notionalUsd"] == 3.69
+    scope["SMART_PORTFOLIO"] = PoolConfig(equity_cap=Decimal(".02"), weight_pct=Decimal("1"))
+    plan = scope["api_v16_portfolio_status"](None)
+    assert plan["allocations"][0]["notionalUsd"] == 6.0
+    scope["smart_portfolio_available_cash"] = lambda _: Decimal("0")
+    plan = scope["api_v16_portfolio_status"](None)
+    assert plan["allocations"] == []
+
+
+def test_live_settings_persist_and_validate_without_changing_cap(tmp_path):
+    cfg = PoolConfig(equity_cap=Decimal(".02"))
+    path = tmp_path / "pool.json"
+    updated = save_pool_settings(cfg, {"symbols": ["META", "AMD"], "weightPct": 1.5}, path)
+    assert updated.weight_pct == Decimal("1.5") and updated.symbols == {"META", "AMD"}
+    assert updated.stock_limit == 5 and updated.equity_cap == Decimal(".02")
+    env = {"TRADEBOT_SMART_PORTFOLIO_ENABLED": "true", "TRADEBOT_SMART_PORTFOLIO_EQUITY_CAP": ".02",
+           "TRADEBOT_SMART_PORTFOLIO_SETTINGS_FILE": str(path)}
+    assert load_pool_config(env) == updated
+    for payload in ({"symbols": ["MARA"], "weightPct": 2}, {"symbols": ["META"], "weightPct": 20},
+                    {"symbols": ["META"], "weightPct": "NaN"}):
+        with pytest.raises(ValueError):
+            save_pool_settings(cfg, payload, path)
+    assert load_pool_config(env) == updated
+    path.write_text("corrupt")
+    assert load_pool_config(env).symbols == frozenset()

@@ -24,6 +24,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.config import CRYPTO_ENABLED
 from backend.read_only_broker import ReadOnlyTradingClient, StockTrialTradingClient
 from backend.stock_buy_risk import ROUND_TRIP_COST_ALLOWANCE, cap_stock_buy_notional
+from backend.smart_portfolio import (
+    POOL_SYMBOLS, load_pool_config, pool_target_notional, protected_pool_cash, verified_vault_reserve,
+    verify_pool_entry_asset_and_session,
+)
 from backend.stock_broker_state import STOCK_QUOTE_MAX_AGE_SECONDS
 from backend.stock_sell_preview import stock_sell_preview
 from backend.stock_exit_reservation import emergency_latched, latch_emergency, recover_exits, reserve_exit
@@ -167,6 +171,8 @@ CHECK_INTERVAL = 60
 UNIVERSE_REFRESH_SECONDS = 60 * 30
 
 MAX_POSITIONS = 1
+# Separate explicit opt-in. Defaults preserve the existing single-stock execution path.
+SMART_PORTFOLIO = load_pool_config()
 
 # V15.9 — AI-controlled portfolio capacity.
 # The legacy slider is no longer the live position limit while this is enabled.
@@ -1885,6 +1891,11 @@ def allowed_new_position_count():
 
 
 def calculate_new_position_notional():
+    if globals().get("SMART_PORTFOLIO") is not None:
+        try:
+            return pool_target_notional(smart_portfolio_available_cash(stock_account(trading_client)), weight_pct=SMART_PORTFOLIO.weight_pct)
+        except Exception:
+            return 0.0
     account = get_account()
     equity = float(account.equity)
     buying_power = float(account.buying_power)
@@ -2082,6 +2093,7 @@ def two_stock_buy_allowed(symbol: str) -> bool:
 
 def can_buy_symbol(symbol: str):
     sym = str(symbol or "").upper().strip()
+    pool = globals().get("SMART_PORTFOLIO")
     if TRADEBOT_STOCK_BUYS_PAUSED:
         return False, "stock buys paused pending two-stock validation"
     if not two_stock_buy_allowed(sym):
@@ -2090,6 +2102,10 @@ def can_buy_symbol(symbol: str):
             if TRADEBOT_PERFORMANCE_UNIVERSE_MODE
             else "two-stock watchlist: automatic stock buys limited to TSLA and SPCX"
         )
+    if pool is not None and sym not in pool.symbols:
+        return False, "Outside the configured Smart Portfolio pool"
+    if pool is not None and today_symbol_buy_count(sym) >= 1:
+        return False, f"{sym} already bought today (Smart Portfolio daily lock)"
     # MARA: one successful buy per trading day, even if the position is sold
     # manually or the service restarts. This is independent of the daily lock.
     if sym == "MARA" and today_symbol_buy_count(sym) >= MARA_DAILY_ENTRY_LIMIT:
@@ -2111,7 +2127,7 @@ def can_buy_symbol(symbol: str):
     if position is not None and Decimal(str(position.qty)) != 0:
         return False, f"{sym} already holding"
     from backend.v19_stock_crypto_capacity import stock_crypto_capacity
-    capacity = stock_crypto_capacity({}, trading_client, MIN_ORDER_NOTIONAL)
+    capacity = stock_crypto_capacity({}, trading_client, MIN_ORDER_NOTIONAL, pool=pool)
     if not capacity["availableSlots"]:
         return False, "No stock entry capacity" if "openStockPositions" in capacity else capacity["reason"]
     return True, ""
@@ -2175,7 +2191,13 @@ def stock_buy_stop_distance_pct(symbol):
     )
 
 
+def smart_portfolio_available_cash(account):
+    reserve = verified_vault_reserve(profit_vault_file_path(), get_usd_to_gbp_rate())
+    return protected_pool_cash(account, reserve, max(CASH_BUFFER, FULL_BUY_CASH_BUFFER))
+
+
 def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", scan: Optional[Dict[str, Any]] = None):
+    pool = globals().get("SMART_PORTFOLIO")
     if TRADEBOT_STOCK_BUYS_PAUSED:
         raise ValueError("BUY BLOCKED | stock buys paused pending two-stock validation")
     if str(symbol or "").upper().strip() not in TECH_GIANT_STOCK_ALLOWED:
@@ -2194,6 +2216,11 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
     if not eligible:
         raise ValueError(f"BUY BLOCKED | {gate_reason}")
     account = stock_account(trading_client)
+    if pool is not None:
+        if not scan or not portfolio_quote_is_current(scan.get("quoteTimestamp")):
+            raise ValueError("BUY BLOCKED | Smart Portfolio scan is stale or unavailable")
+        verify_pool_entry_asset_and_session(trading_client, symbol, pool)
+        notional_amount = pool_target_notional(smart_portfolio_available_cash(account), notional_amount, weight_pct=pool.weight_pct)
     stop_distance_pct = stock_buy_stop_distance_pct(symbol)
     notional_amount = cap_stock_buy_notional(
         requested=notional_amount,
@@ -2202,15 +2229,35 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
         buying_power=account.buying_power,
         stop_distance_pct=stop_distance_pct,
         minimum_order=MIN_ORDER_NOTIONAL,
+        **({"max_equity_fraction": pool.equity_cap} if pool is not None else {}),
     )
     if isinstance(trading_client, ReadOnlyTradingClient):
         raise RuntimeError("TradeBot is read-only. Broker orders are disabled.")
     if not bot_enabled or emergency_stop:
         raise RuntimeError("BUY BLOCKED | trading paused or emergency stop active")
     get_quote(symbol, require_fresh=True)
+    def check_entry_capacity():
+        if not verify_entry_slot(trading_client) or ai_position_capacity_payload().get("availableSlots", 0) <= 0:
+            return False
+        if pool is None:
+            return True
+        try:
+            if globals().get("SMART_PORTFOLIO") != pool:
+                return False
+            current = stock_account(trading_client)
+            requested = pool_target_notional(smart_portfolio_available_cash(current), notional_amount, weight_pct=pool.weight_pct)
+            capped = cap_stock_buy_notional(requested=requested, equity=current.equity,
+                cash=current.cash, buying_power=current.buying_power,
+                stop_distance_pct=stop_distance_pct, minimum_order=MIN_ORDER_NOTIONAL,
+                max_equity_fraction=pool.equity_cap)
+            return str(current.id) == str(account.id) and capped >= notional_amount
+        except Exception:
+            return False
+
     client_order_id = reserve_stock_purchase(
         db_connect, trading_client, symbol, notional_amount, account.id,
-        check_capacity=lambda: verify_entry_slot(trading_client) and ai_position_capacity_payload().get("availableSlots", 0) > 0,
+        check_capacity=check_entry_capacity,
+        allow_verified_holdings=pool is not None,
     )
     order = MarketOrderRequest(
         symbol=symbol, notional=round(notional_amount, 2), side=OrderSide.BUY,
@@ -4756,6 +4803,8 @@ def get_weakest_position_for_rotation():
 
 def maybe_rotate_weakest_into_best(scans):
     global last_rotation_ts
+    if globals().get("SMART_PORTFOLIO") is not None:
+        return "ROTATION SKIP | Smart Portfolio positions are independent"
     if not PROFIT_MODE_ENABLED or not ROTATION_MODE_ENABLED or manual_override or emergency_stop:
         return ""
     if time.time() - last_rotation_ts < ROTATION_COOLDOWN_SECONDS:
@@ -5057,6 +5106,24 @@ def manage_money_mode_positions():
         highest = p["highest"]
 
         if price <= 0 or entry <= 0 or qty <= DUST_THRESHOLD:
+            continue
+
+        # Opt-in pool positions use the existing verified, profit-only limit sell
+        # boundary. No rotation, forced stop or averaging down. Non-pool holdings
+        # (including MARA) keep their unchanged exit rules.
+        pool = globals().get("SMART_PORTFOLIO")
+        if pool is not None and symbol in POOL_SYMBOLS:
+            if not (p.get("sellPreview") or {}).get("verifiedBotQuantity"):
+                continue
+            if Decimal(str(price)) < Decimal(str(entry)) * (Decimal("1.02") + ROUND_TRIP_COST_ALLOWANCE):
+                continue
+            try:
+                if trading_client.get_clock().is_open is True and not pdt_aware_should_avoid_sell(symbol, "SMART PORTFOLIO PROFIT TARGET", p["pnlPct"]):
+                    result = market_sell_qty(symbol, qty, entry=entry, price=price, reason="SMART PORTFOLIO PROFIT TARGET")
+                    if result and result.get("ok"):
+                        print(f"SMART PORTFOLIO PROFIT EXIT | symbol={symbol} qty={qty:.9f}")
+            except Exception as e:
+                print(f"SMART PORTFOLIO SELL ERROR {symbol}: {e}")
             continue
 
         fast_stop, fast_stop_reason = should_fast_stop(p)
@@ -5549,7 +5616,8 @@ def _stock_gate_audit(rows):
 
 
 def build_v16_portfolio_plan(picks: List[Dict[str, Any]], manual: bool = False, scan_decisions=None) -> Dict[str, Any]:
-    account = get_account()
+    pool = globals().get("SMART_PORTFOLIO")
+    account = stock_account(trading_client) if pool is not None else get_account()
     equity = float(account.equity)
     buying_power = max(0.0, float(account.buying_power))
     managed_capital = max(0.0, float(effective_trading_equity(equity) if "effective_trading_equity" in globals() else equity))
@@ -5557,6 +5625,14 @@ def build_v16_portfolio_plan(picks: List[Dict[str, Any]], manual: bool = False, 
     structural_slots = max(0, int(ai_position_capacity_payload().get("structuralAvailableSlots") or allowed_new_position_count()))
     daily_slots = max(0, int(MAX_NEW_BUYS_PER_DAY_PDT_AWARE - today_buy_count())) if PDT_AWARE_MODE_ENABLED else AI_PORTFOLIO_MAX_ORDERS_PER_CYCLE
     order_limit = max(0, min(structural_slots, daily_slots, AI_PORTFOLIO_MAX_ORDERS_PER_CYCLE))
+    if pool is not None:
+        # Keep purchase acknowledgements and fill verification serialized. Multiple
+        # holdings may coexist, but only one new order is planned per cycle.
+        order_limit = min(order_limit, 1, ai_position_capacity_payload().get("availableSlots", 0))
+        try:
+            usable_cash = float(smart_portfolio_available_cash(account))
+        except Exception:
+            usable_cash = 0.0
 
     ranked: List[Dict[str, Any]] = []
     decisions: List[Dict[str, Any]] = []
@@ -5794,9 +5870,11 @@ def build_v16_portfolio_plan(picks: List[Dict[str, Any]], manual: bool = False, 
         str(row.get("symbol") or ""),
     ))
 
-    single_full_buy = bool(V17_SINGLE_FULL_BUY_MODE or (FULL_BUY_WHEN_ONE_POSITION and effective_max_positions() <= 1))
-    reserve_pct = 0.0 if single_full_buy else _v16_cash_reserve_pct(actionable_ranked)
-    if single_full_buy:
+    single_full_buy = pool is None and bool(V17_SINGLE_FULL_BUY_MODE or (FULL_BUY_WHEN_ONE_POSITION and effective_max_positions() <= 1))
+    reserve_pct = 0.0 if single_full_buy or pool is not None else _v16_cash_reserve_pct(actionable_ranked)
+    if pool is not None:
+        deployable = usable_cash
+    elif single_full_buy:
         # Use all currently available deployable cash for the #1 qualified candidate,
         # leaving only the explicit full-buy cash buffer. Do not apply the legacy
         # 45% portfolio weight or V10 per-position cap to this user-selected mode.
@@ -5815,7 +5893,9 @@ def build_v16_portfolio_plan(picks: List[Dict[str, Any]], manual: bool = False, 
         total_strength = sum(strengths) or 1.0
         remaining = deployable
         for index, (item, strength) in enumerate(zip(actionable_ranked, strengths)):
-            if single_full_buy:
+            if pool is not None:
+                amount = pool_target_notional(deployable, remaining, weight_pct=pool.weight_pct)
+            elif single_full_buy:
                 amount = round(max(0.0, remaining), 2)
             else:
                 raw_weight = strength / total_strength
@@ -5831,6 +5911,8 @@ def build_v16_portfolio_plan(picks: List[Dict[str, Any]], manual: bool = False, 
                     requested=amount, equity=account.equity, cash=account.cash,
                     buying_power=account.buying_power, stop_distance_pct=stop_pct,
                     minimum_order=MIN_ORDER_NOTIONAL,
+                    **({"max_equity_fraction": globals()["SMART_PORTFOLIO"].equity_cap}
+                       if globals().get("SMART_PORTFOLIO") is not None else {}),
                 )
             except ValueError as exc:
                 for decision in decisions:
@@ -5916,7 +5998,10 @@ def build_v16_portfolio_plan(picks: List[Dict[str, Any]], manual: bool = False, 
         "cashReserveGbp": round(money_gbp(max(0.0, usable_cash - allocated)), 2),
         "deployableUsd": allocated,
         "deployableGbp": round(money_gbp(allocated), 2),
-        "allocationMethod": "score-weighted; stronger qualified candidates receive more capital; cash remains only when breadth/quality is insufficient or safety caps apply",
+        "smartPortfolioEnabled": pool is not None,
+        "poolTargetWeightPct": float(pool.weight_pct) if pool is not None else None,
+        "poolEquityCapPct": float(pool.equity_cap * 100) if pool is not None else None,
+        "allocationMethod": ("Smart Portfolio: one qualified new stock per cycle; configured fraction of protected free cash, further restricted by the approved equity cap" if pool is not None else "score-weighted; stronger qualified candidates receive more capital; cash remains only when breadth/quality is insufficient or safety caps apply"),
         "allocations": [{k: v for k, v in row.items() if k != "scan"} for row in allocations],
         "explanation": (
             f"Reviewed {len(picks)} live scanner candidate(s) using {threshold_mode.lower().replace('_', ' ')} thresholding "
@@ -6035,6 +6120,9 @@ def api_v16_portfolio_status(request: Request):
     return payload
 
 def money_mode_buy(scans, manual=False):
+    pool = globals().get("SMART_PORTFOLIO")
+    if pool is not None and not AI_PORTFOLIO_MANAGER_ENABLED:
+        return "BUY BLOCKED | Smart Portfolio requires the existing gated planner"
     if TRADEBOT_V2_ENABLED and not PAPER and not TRADEBOT_V2_LIVE_ENABLED:
         # Validation mode must still run the complete decision pipeline so V2 can
         # record approved/rejected observations without submitting a live order.
@@ -6093,7 +6181,7 @@ def money_mode_buy(scans, manual=False):
         log_summary=True,
     )
     if manual and not picks:
-        if A_PLUS_BLOCK_LOW_CONFIDENCE_MANUAL_BUY:
+        if pool is not None or A_PLUS_BLOCK_LOW_CONFIDENCE_MANUAL_BUY:
             return "No A+ sniper candidates ready. Manual Money Buy blocked by Trade Quality Gate."
         picks = [s for s in scans if can_buy_symbol(s["symbol"])[0] and s["spread"] <= MAX_SPREAD]
         picks.sort(key=lambda x: (-x["confidence"], -x["quality_score"], x["spread"]))
@@ -6128,10 +6216,10 @@ def money_mode_buy(scans, manual=False):
         # is submitted. This is authoritative in one-position/full-buy mode and
         # prevents any stale planner value, V10 sizing, AI risk multiplier,
         # profit-banking cap or portfolio-weight rule from shrinking the order.
-        if bool(globals().get("V17_SINGLE_FULL_BUY_MODE", False)) or (
+        if pool is None and (bool(globals().get("V17_SINGLE_FULL_BUY_MODE", False)) or (
             bool(globals().get("FULL_BUY_WHEN_ONE_POSITION", False))
             and effective_max_positions() <= 1
-        ):
+        )):
             try:
                 live_account = get_account()
                 live_equity = max(0.0, float(live_account.equity))

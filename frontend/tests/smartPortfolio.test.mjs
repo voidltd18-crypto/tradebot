@@ -14,12 +14,14 @@ const data = {
 };
 const preview = (overrides = {}) => smartPortfolioPreview({ data, connected: true, now, ...overrides });
 
-test("five 2% slices and uncommitted cash; live limit remains one", () => {
+test("four new 2% slices because MARA counts toward the five-stock cap", () => {
   const p = preview();
   assert.equal(p.rows.length, 5);
   assert.equal(p.rows[0].targetUsd, 14.8);
-  assert.equal(p.targetUsd, 74);
-  assert.equal(p.reserveUsd, 666.28);
+  assert.equal(p.targetUsd, 59.2);
+  assert.equal(p.reserveUsd, 681.08);
+  assert.equal(p.scenarioSlots, 4);
+  assert.equal(p.rows.filter(r => r.waiting).length, 1);
   assert.equal(p.liveLimit, 1);
   assert.equal(p.availableSlots, 0);
   assert.ok(p.rows.every(r => r.livePlanUsd === null));
@@ -73,4 +75,17 @@ test("only a fresh existing live plan is displayed, never synthesized", () => {
   }
   assert.ok(preview({ plan, data: { ...freeSlotData, market: { isOpen: false } } }).rows.every(r => r.livePlanUsd === null));
   assert.ok(preview({ plan, data: { ...freeSlotData, approvedStockSymbols: ["META"] } }).rows.every(r => r.livePlanUsd === null));
+});
+
+test("broker stock count includes other holdings, and crypto does not take a stock slot", () => {
+  const p = preview({ data: { ...data, positions: [{ symbol: "MARA" }, { symbol: "XRPUSD", assetClass: "crypto" }],
+    positionCapacity: { openStockPositions: 3, stockPositionLimit: 5, availableSlots: 2 } } });
+  assert.equal(p.existingStockCount, 3);
+  assert.equal(p.scenarioSlots, 2);
+  assert.equal(p.rows.filter(r => !r.waiting).length, 2);
+});
+test("no new scenario allocation when five stocks already held", () => {
+  const p = preview({ data: { ...data, positions: ["MARA", "AAPL", "MSFT", "TSLA", "AVGO"].map(symbol => ({ symbol })) } });
+  assert.equal(p.scenarioSlots, 0);
+  assert.equal(p.targetUsd, 0);
 });

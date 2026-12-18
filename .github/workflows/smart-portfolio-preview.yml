@@ -1,17 +1,30 @@
-name: Smart Portfolio preview
+name: Smart Portfolio safety and build
 on:
   pull_request:
     paths:
-      - 'frontend/src/lib/smartPortfolio.mjs'
-      - 'frontend/src/components/SmartPortfolioPanel.tsx'
-      - 'frontend/src/pages/PortfolioPage.tsx'
-      - 'frontend/src/App.tsx'
-      - 'frontend/tests/smartPortfolio.test.mjs'
+      - 'backend/smart_portfolio.py'
+      - 'backend/stock_buy_risk.py'
+      - 'backend/stock_ownership.py'
+      - 'backend/v19_stock_crypto_capacity.py'
+      - 'backend/legacy/monolith.py'
+      - 'backend/main.py'
+      - 'tests/test_smart_portfolio.py'
+      - 'frontend/**'
       - '.github/workflows/smart-portfolio-preview.yml'
 permissions:
   contents: read
 jobs:
-  preview:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pytest requests
+      - run: python -m py_compile backend/legacy/monolith.py backend/main.py backend/smart_portfolio.py backend/stock_buy_risk.py backend/stock_ownership.py backend/v19_stock_crypto_capacity.py
+      - run: python -m pytest -q tests/test_smart_portfolio.py tests/test_stock_ownership.py tests/test_stock_exit_reservation.py tests/test_stock_broker_state.py tests/test_stock_buy_risk.py tests/test_portfolio_allocation_preview.py tests/test_v19_stock_crypto_capacity.py
+  frontend:
     runs-on: ubuntu-latest
     defaults:
       run:

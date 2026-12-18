@@ -7,8 +7,11 @@ from __future__ import annotations
 import math
 
 
-def stock_crypto_capacity(base_payload, trading_client, min_notional=1.0):
+def stock_crypto_capacity(base_payload, trading_client, min_notional=1.0, *, pool=None):
     """Fail closed when Alpaca positions or cash cannot be verified."""
+    if pool is not None:
+        from backend.smart_portfolio import pool_capacity
+        return {**base_payload, **pool_capacity(trading_client, pool, min_notional)}
     payload = dict(base_payload)
     payload.update({
         "effectiveMaxPositions": 2,
@@ -65,6 +68,10 @@ def install_stock_crypto_capacity(legacy):
     original = legacy.ai_position_capacity_payload
 
     def capacity():
+        pool = getattr(legacy, "SMART_PORTFOLIO", None)
+        if pool is not None:
+            return stock_crypto_capacity({}, legacy.trading_client,
+                                         min_notional=getattr(legacy, "MIN_ORDER_NOTIONAL", 1.0), pool=pool)
         return stock_crypto_capacity(
             original(),
             legacy.trading_client,
