@@ -182,7 +182,7 @@ _pool_settings_lock = Lock()
 def _smart_portfolio_settings_payload():
     pool = _legacy.SMART_PORTFOLIO
     if pool is None:
-        return {"enabled": False, "executionEnabled": False, "weightPct": 2, "maxWeightPct": 2,
+        return {"enabled": False, "executionEnabled": False, "weightPct": 2, "maxWeightPct": 100,
                 "stockLimit": 5, "profitTargetPct": 2, "symbols": sorted(POOL_SYMBOLS)}
     return {**pool.payload(), "executionEnabled": bool(_legacy.LIVE_STOCK_TRIAL and _legacy.bot_enabled
             and not _legacy.emergency_stop and not _legacy.TRADEBOT_STOCK_BUYS_PAUSED)}

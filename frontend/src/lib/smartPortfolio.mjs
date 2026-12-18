@@ -2,6 +2,7 @@
 // USD cents are used for allocation arithmetic; GBP is display-only.
 export const POOL_STOCKS = ["META", "AMZN", "GOOGL", "NVDA", "AMD"];
 export const POOL_STOCK_LIMIT = 5;
+export const POOL_MAX_WEIGHT_PCT = 100;
 const MAX_AGE_MS = 5 * 60 * 1000;
 
 function number(value) {
@@ -31,7 +32,7 @@ export function smartPortfolioPreview({
     && fresh(data.quickStatusUpdatedAt, now) && figures.every(n => n !== null && n >= 0)
     && Array.isArray(data.positions);
   const cashCents = verified ? Math.floor(Math.min(...figures) * 100 + 1e-7) : null;
-  const weightPct = Math.min(20, Math.max(0, number(weight) ?? 0));
+  const weightPct = Math.min(POOL_MAX_WEIGHT_PCT, Math.max(0.5, number(weight) ?? 2));
   const symbols = POOL_STOCKS.filter(s => array(selected).includes(s));
   const held = new Set(array(data.positions).map(symbolOf));
   // The preview cannot assume a holding is crypto unless explicitly identified.
@@ -40,6 +41,7 @@ export function smartPortfolioPreview({
   const existingStockCount = Math.max(stockSymbols.size, brokerStockCount ?? 0);
   const scenarioSlots = Math.max(0, POOL_STOCK_LIMIT - existingStockCount);
   let remainingSlots = scenarioSlots;
+  let remainingCashCents = cashCents ?? 0;
   const approved = Array.isArray(data.approvedStockSymbols) ? new Set(data.approvedStockSymbols) : null;
   const planFresh = verified && plan.manual !== true && fresh(plan.createdAt, now)
     && !["STALE_PREVIEW", "PREVIEW_UNAVAILABLE"].includes(plan.status);
@@ -52,7 +54,9 @@ export function smartPortfolioPreview({
     const existing = held.has(symbol);
     const waiting = !existing && remainingSlots <= 0;
     if (!existing && !waiting) remainingSlots -= 1;
-    const targetCents = verified && !existing && !waiting ? Math.floor(cashCents * weightPct / 100 + 1e-7) : 0;
+    const targetCents = verified && !existing && !waiting
+      ? Math.min(remainingCashCents, Math.floor(cashCents * weightPct / 100 + 1e-7)) : 0;
+    remainingCashCents -= targetCents;
     const gate = audit.find(row => symbolOf(row) === symbol);
     const decision = decisions.find(row => symbolOf(row) === symbol);
     const allocation = allocations.find(row => symbolOf(row) === symbol);

@@ -14,6 +14,7 @@ from backend.stock_broker_state import stock_account, verify_entry_slot
 
 POOL_SYMBOLS = frozenset(("META", "AMZN", "GOOGL", "NVDA", "AMD"))
 DEFAULT_WEIGHT_PCT = Decimal("2")
+MAX_WEIGHT_PCT = Decimal("100")
 CENT = Decimal("0.01")
 
 
@@ -28,8 +29,8 @@ class PoolConfig:
         if type(self.stock_limit) is not int or self.stock_limit != 5:
             raise ValueError("Smart Portfolio has a five-stock maximum including existing holdings")
         weight = _number(self.weight_pct)
-        if not Decimal("0.5") <= weight <= Decimal("2") or weight % Decimal("0.5"):
-            raise ValueError("Live allocation must be 0.5%, 1%, 1.5% or 2%")
+        if not Decimal("0.5") <= weight <= MAX_WEIGHT_PCT or weight % Decimal("0.5"):
+            raise ValueError("Live allocation must be 0.5% to 100% in increments of 0.5%")
         if self.equity_cap not in (Decimal("0.005"), Decimal("0.02")):
             raise ValueError("Unapproved Smart Portfolio equity cap")
         if not isinstance(self.symbols, frozenset) or not self.symbols <= POOL_SYMBOLS:
@@ -38,7 +39,7 @@ class PoolConfig:
 
     def payload(self):
         return {"enabled": True, "stockLimit": self.stock_limit,
-                "weightPct": float(self.weight_pct), "maxWeightPct": 2,
+                "weightPct": float(self.weight_pct), "maxWeightPct": float(MAX_WEIGHT_PCT),
                 "equityCapPct": float(self.equity_cap * 100),
                 "symbols": sorted(self.symbols), "profitTargetPct": 2}
 
@@ -135,7 +136,7 @@ def protected_pool_cash(account, reserve, buffer):
 
 def pool_target_notional(available, requested=None, *, weight_pct=DEFAULT_WEIGHT_PCT):
     weight = _number(weight_pct)
-    if not Decimal("0.5") <= weight <= Decimal("2"):
+    if not Decimal("0.5") <= weight <= MAX_WEIGHT_PCT or weight % Decimal("0.5"):
         raise ValueError("Smart Portfolio allocation outside approved range")
     cap = _number(available) * weight / 100
     if requested is not None:

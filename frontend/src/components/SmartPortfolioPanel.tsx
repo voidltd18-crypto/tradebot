@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Card } from "./Card";
 import { gbp, usd } from "../lib/format";
 import { API_URL, readJson } from "../lib/api";
-import { POOL_STOCKS, smartPortfolioPreview } from "../lib/smartPortfolio.mjs";
+import { POOL_STOCKS, POOL_MAX_WEIGHT_PCT, smartPortfolioPreview } from "../lib/smartPortfolio.mjs";
 import type { AnyObj } from "../lib/types";
 
 const COLORS = ["#38bdf8", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
@@ -37,12 +37,13 @@ export function SmartPortfolioPanel({ data, plan, connected, authToken }: {
   }, [authToken]);
   useEffect(() => { load(); }, [load]);
   const enabled = settings.enabled === true;
+  const sliderMax = enabled ? Math.min(POOL_MAX_WEIGHT_PCT, Number(settings.maxWeightPct) || 2) : POOL_MAX_WEIGHT_PCT;
   const currentSymbols = Array.isArray(settings.symbols) ? settings.symbols : [];
   const dirty = enabled && (weight !== Number(settings.weightPct)
     || selected.length !== currentSymbols.length || selected.some(s => !currentSymbols.includes(s)));
   const save = async () => {
     if (!enabled || !dirty || saving) return;
-    if (!window.confirm(`Apply ${weight}% per new stock to real-money TradeBot execution? Existing positions will not be rebalanced. This applies to future eligible orders only.`)) return;
+    if (!window.confirm(`Apply a ${weight}% free-cash target per new stock to real-money TradeBot execution? Actual orders remain within the ${settings.equityCapPct}% equity ceiling. Existing positions will not be rebalanced; this applies to future eligible orders only.`)) return;
     setSaving(true); setMessage(""); setError("");
     try {
       const res = await fetch(`${API_URL}/v19/smart-portfolio/settings`, {
@@ -51,7 +52,7 @@ export function SmartPortfolioPanel({ data, plan, connected, authToken }: {
       });
       const json = await readJson(res);
       if (!res.ok) throw new Error(json?.detail || "Could not save live settings");
-      sync(json); setMessage("Saved. Future qualifying orders use these settings.");
+      sync(json); setMessage("Saved. Future qualifying orders use this target subject to the equity ceiling and other live safeguards.");
     } catch (e: any) { setError(e?.message || "Save failed"); }
     finally { setSaving(false); }
   };
@@ -79,9 +80,10 @@ export function SmartPortfolioPanel({ data, plan, connected, authToken }: {
     </div>
     <label style={{ display: "block", margin: "16px 0" }}>
       Target share of free cash per selected stock: <b>{weight}%</b>
-      <input type="range" min={0.5} max={enabled ? 2 : 20} step={0.5} value={weight} disabled={saving}
+      <input type="range" min={0.5} max={sliderMax} step={0.5} value={weight} disabled={saving}
         onChange={e => setWeight(Number(e.target.value))} style={{ display: "block", width: "100%" }} />
     </label>
+    {enabled && <p className="muted">This slider changes the cash target, not the {settings.equityCapPct}% account-equity order ceiling. Actual orders may be much smaller. The scenario never allocates more than the available cash.</p>}
     <div className="actions">
       {enabled && <button disabled={!dirty || saving} onClick={save}>{saving ? "Saving..." : "Apply live allocation"}</button>}
       <button className="ghost" disabled={saving} onClick={load}>Refresh live settings</button>
@@ -115,6 +117,6 @@ export function SmartPortfolioPanel({ data, plan, connected, authToken }: {
       </tr>)}
       {!preview.rows.length && <tr><td colSpan={4}>No pool stocks selected.</td></tr>}</tbody>
     </table></div>
-    <p className="muted">The chart is an illustration in display order, not a stock ranking. The live scanner independently chooses qualifying entries, one new order per cycle, after ownership, cash, account, quote and equity-cap checks. A 2% net outcome is not guaranteed; losing positions can remain occupied.</p>
+    <p className="muted">The chart shows targets from the current cash snapshot in display order, capped by the remaining scenario cash; it is not a stock ranking or the actual order size. The live scanner independently chooses qualifying entries, one new order per cycle, after ownership, cash, account, quote and equity-cap checks. A 2% net outcome is not guaranteed; losing positions can remain occupied.</p>
   </Card>;
 }
