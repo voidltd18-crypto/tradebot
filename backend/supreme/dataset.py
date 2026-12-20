@@ -7,9 +7,10 @@ from pathlib import Path
 import sqlite3
 import tempfile
 
+from .session_labels import Calendar
 from .evidence import CORE, chronological_split, hash_file, open_snapshot, utc, validated_outcomes
 
-def build(source, destination, horizon=24):
+def build(source, destination, horizon=24, calendar_path=None):
     if horizon not in (1,24,72,120):
         raise ValueError("Unsupported horizon")
     source=Path(source).resolve(strict=True)
@@ -22,7 +23,14 @@ def build(source, destination, horizon=24):
     with closing(open_snapshot(source)) as src:
         before=hash_file(source)
         src.execute("BEGIN")
-        labels,quality=validated_outcomes(src,horizon,15)
+        if src.execute("SELECT 1 FROM sqlite_master WHERE name='supreme_batch_state'").fetchone():
+            raise ValueError("Incomplete batch extract")
+        if src.execute("SELECT 1 FROM sqlite_master WHERE name='supreme_manifest'").fetchone():
+            source_manifest=json.loads(src.execute("SELECT manifest_json FROM supreme_manifest").fetchone()[0])
+            if source_manifest.get("mutable_outcomes_reconciliation_required"):
+                raise ValueError("Non-atomic outcomes require independent reconciliation")
+        calendar=Calendar.from_csv(calendar_path) if calendar_path else None
+        labels,quality=validated_outcomes(src,horizon,15,calendar)
         summary=chronological_split(labels)
         src.rollback()
     if before!=hash_file(source) or any(Path(str(source)+s).exists() for s in ("-wal","-shm")):
@@ -74,6 +82,7 @@ def build(source, destination, horizon=24):
                       "quality":quality,"split":summary,"feature_columns":list(CORE),
                       "estimated_costs_only":True,"rich_features_excluded":True,
                       "fresh_holdout_required":True,"promotion_eligible":False,
+                      "calendar_sha256":hash_file(Path(calendar_path)) if calendar_path else None,
                       "test_access_policy":"Do not read targets for test until selection frozen"}
             dst.execute("INSERT INTO manifest VALUES (?)",(json.dumps(manifest,sort_keys=True),))
             dst.commit()
@@ -89,8 +98,9 @@ def main():
     p.add_argument("source")
     p.add_argument("destination")
     p.add_argument("--horizon",type=int,default=24)
+    p.add_argument("--calendar",help="Independently verified UTC open/close CSV")
     a=p.parse_args()
-    print(json.dumps(build(a.source,a.destination,a.horizon),indent=2,allow_nan=False))
+    print(json.dumps(build(a.source,a.destination,a.horizon,a.calendar),indent=2,allow_nan=False))
 
 if __name__=="__main__":
     main()

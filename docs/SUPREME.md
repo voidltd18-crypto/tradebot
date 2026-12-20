@@ -123,3 +123,29 @@ the analyst must not access test targets until the candidate is frozen.
 No production data or private extract is committed. A real snapshot/export
 and separate reconciled broker fills/fees and continuous bar evidence remain
 required before model comparison or live approval.
+
+## Bounded batches and session-aware audit (research only)
+
+The full live source extraction timed out at its 30-second cap. Use keyset
+batches with a fixed rowid high-water per table, atomic local checkpoints,
+and a 5-second per-call source budget. Resume only the same private output.
+The output spans multiple read transactions, not a point-in-time snapshot.
+The cleaner refuses it until mutable outcomes are independently reconciled.
+Never run a tight retry loop on a live service.
+
+```sh
+python -m backend.supreme.batch_export /var/data/trades.db /private/research/batched.db --rows 2000 --seconds 5
+```
+
+Legacy `_v2_session_due_at` (production commit 1958935, lines 2975–3011)
+uses one market hour or one/three/five trading sessions, not elapsed hours.
+It carries a stale same-day close across an after-close rollover in the
+one-hour branch. The observed 18 Dec 2026 21:00:01 UTC pilot checkpoint
+for a one-hour label was 25 Dec 09:00 UTC; quarantine rather than rewrite.
+Legacy calendar logic skips weekends but does not explicitly skip holidays.
+Supply an independently verified complete session CSV (columns
+`open_utc,close_utc`) to the offline dataset builder, e.g. `--calendar /private/sessions.csv`.
+Without a calendar, output is provisional elapsed-only research. The
+calendar checker fails closed if dates are unavailable or the intended
+checkpoint lands outside a shortened session; it doesn't fabricate prices.
+No live scheduler changes were made.

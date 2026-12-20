@@ -141,7 +141,7 @@ def rich_coverage(conn):
             "point_in_time_verified": False, "used_for_model": False}
 
 
-def validated_outcomes(conn, horizon, max_delay_minutes):
+def validated_outcomes(conn, horizon, max_delay_minutes, calendar=None):
     dcols, ocols = columns(conn,"v2_setup_decisions"), columns(conn,"v2_observation_outcomes")
     dr = {"id","timestamp","symbol","decision","stage","price",*CORE}
     ore = {"id","decision_id","symbol","observed_at","entry_price","outcome_price","return_pct",
@@ -174,7 +174,9 @@ def validated_outcomes(conn, horizon, max_delay_minutes):
             reason = "invalid_timestamps"
         elif symbol == "SPCX" and start < datetime(2026,6,12,tzinfo=timezone.utc):
             reason = "spcx_prior_issuer"
-        elif abs((due-observed).total_seconds()-horizon*3600)>300:
+        elif calendar is not None and calendar.check(observed,due,horizon):
+            reason = calendar.check(observed,due,horizon)
+        elif calendar is None and abs((due-observed).total_seconds()-horizon*3600)>300:
             reason = "horizon_mismatch"
         elif r["outcome_source"] not in SOURCES or not (due <= bar <= due+timedelta(minutes=max_delay_minutes)):
             reason = "unverified_checkpoint"
@@ -203,7 +205,7 @@ def validated_outcomes(conn, horizon, max_delay_minutes):
     return labels, {"joined_complete_rows":total,"accepted_rows":len(labels),
                     "excluded":dict(rejects),
                     "source_counts":dict(Counter(x["source"] for x in labels)),
-                    "cost_is_estimated":True}
+                    "cost_is_estimated":True,"horizon_policy":"verified_session_calendar" if calendar else "provisional_elapsed_only"}
 
 
 def chronological_split(labels):
