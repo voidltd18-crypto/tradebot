@@ -74,3 +74,36 @@ def promotion_blockers(*, independent_prices=False, broker_fees=False,
     """Conservative research evidence gate; never authorizes deployment."""
     gates = locals()
     return tuple(k for k,v in gates.items() if v is not True)
+
+def fill_totals(rows):
+    """Aggregate authenticated partial fill export by hashed order.
+
+    Reject mixed symbol/side/currency and duplicate execution IDs. The return
+    is evidence for reconciliation, not a claim that a legacy entry was
+    bot-owned. Fees remain separate and may be missing.
+    """
+    results = {}
+    seen = set()
+    for row in rows:
+        fill = row["fill_id"]
+        order = row["order_id_sha256"].lower()
+        symbol,side,currency = row["symbol"],row["side"].upper(),row["currency"]
+        at = time(row["timestamp_utc"])
+        qty,price = number(row["quantity"]),number(row["price"])
+        if (not fill or fill in seen or len(order)!=64 or
+            any(c not in "0123456789abcdef" for c in order) or
+            not symbol or side not in ("BUY","SELL") or len(currency)!=3 or
+            not currency.isalpha() or not currency.isupper() or qty<=0 or price<=0):
+            raise ValueError("Invalid or duplicate broker fill")
+        seen.add(fill)
+        v = results.setdefault(order,dict(symbol=symbol,side=side,currency=currency,
+            quantity=Decimal(0),notional=Decimal(0),first_at=at,last_at=at))
+        if (v["symbol"],v["side"],v["currency"]) != (symbol,side,currency):
+            raise ValueError("Conflicting order identities")
+        v["quantity"] += qty
+        v["notional"] += qty*price
+        v["first_at"] = min(at,v["first_at"])
+        v["last_at"] = max(at,v["last_at"])
+    for v in results.values():
+        v["weighted_price"] = v["notional"]/v["quantity"]
+    return results
