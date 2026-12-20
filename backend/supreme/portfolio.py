@@ -108,3 +108,15 @@ def simulate(candidates, cutoff, capital=1000, positions=5, cost_pct="0.20"):
                 total_return_pct=None if opened else str(100*realized/initial),
                 cost_pct=str(cost), independent_prices=False, actual_fills=False,
                 actual_costs=False, true_drawdown=None)
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+    rows = json.load(sys.stdin)
+    for rule in sorted({r["rule"] for r in rows}):
+        candidates = [Candidate.from_row(r) for r in rows if r["rule"] == rule]
+        for cost in ("0.10", "0.20", "0.50"):
+            print(json.dumps(dict(rule=rule, chosen=len(candidates), **simulate(
+                candidates, time("2026-11-01T00:00:00Z"), cost_pct=cost))))
+
