@@ -24,3 +24,14 @@ class IndependentTests(unittest.TestCase):
         self.assertEqual(len(promotion_blockers()),7)
         self.assertNotIn("broker_fees",promotion_blockers(broker_fees=True))
         self.assertIn("broker_fees",promotion_blockers(broker_fees=1))
+
+    def test_partial_fill_reconciliation(self):
+        from backend.supreme.independent import fill_totals
+        a=dict(fill_id="fill1",order_id_sha256="a"*64,symbol="A",side="BUY",
+               currency="USD",timestamp_utc="2026-10-01T12:00:00Z",quantity="1",price="10")
+        b=dict(a,fill_id="fill2",quantity="3",price="14")
+        out=fill_totals([a,b])["a"*64]
+        self.assertEqual(out["quantity"],4)
+        self.assertEqual(out["weighted_price"],13)
+        with self.assertRaises(ValueError): fill_totals([a,a])
+        with self.assertRaises(ValueError): fill_totals([a,dict(b,currency="GBP")])
