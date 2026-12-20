@@ -195,7 +195,8 @@ def validated_outcomes(conn, horizon, max_delay_minutes):
             rejects["repeated_symbol_time_bucket"] += 1
             continue
         seen.add(key)
-        label = {"start":start,"end":bar,"symbol":symbol,"stage":str(r["stage"] or "unknown"),
+        label = {"decision_id":r["decision_id"],"outcome_id":r["outcome_id"],
+                 "start":start,"end":bar,"symbol":symbol,"stage":str(r["stage"] or "unknown"),
                  "decision":str(r["decision"] or "unknown"),"net_return_pct":net,
                  "features":features,"source":r["outcome_source"]}
         labels.append(label)

@@ -86,3 +86,40 @@ python -m unittest discover -s tests -p 'test_supreme_*.py' -v
 ```
 
 Only synthetic fixture data is used. No external dependencies.
+
+## Phase 4 — selective research extract (preferred for the 32.8 GB store)
+
+The production audit on 20 Dec 2026 found 66,599 decisions and 266,396
+outcomes (260,365 complete), covering 768 decision symbols. The 24-hour
+outcomes had 64,650 named-source checkpoints within 15 minutes after due.
+This is not the number of model-ready observations. All research costs
+were fixed estimates (0.1 percentage point), not broker costs. Recent and
+early 300-row rich-memory samples showed different indicator coverage.
+Do not interpret null as zero.
+
+Use a private directory (mode 0700), outside the production persistent disk.
+Run only during an authorised maintenance window, with free disk space.
+The extractor reads the source in a single read-only transaction with a
+30-second default deadline, 500k row and 128 MiB output budgets. It aborts
+without publishing a partial extract if a budget or required schema fails.
+A reader may transiently affect writer/checkpoint performance: monitor the
+service and do not retry in a loop. Optional rich fields are copied for
+coverage diagnostics only, not used in model features.
+
+```sh
+python -m backend.supreme.extract /var/data/trades.db /private/research/raw.db
+# In a separate research environment, after approved private transfer:
+python -m backend.supreme.dataset /private/research/raw.db /private/research/clean24.db
+```
+
+The narrow extract intentionally covers research decisions, all four outcome
+horizons (including incomplete outcomes) and rich memory only; it excludes
+financial-account records, fills, replay points and other payloads. The
+cleaner uses a single fixed horizon, verifies arithmetic and chronological
+alignment, deduplicates symbol/time buckets, and purges crossing labels.
+The output separates numeric model inputs, outcome targets and training-only
+legacy decisions. The partitions are logical, not security boundaries:
+the analyst must not access test targets until the candidate is frozen.
+No production data or private extract is committed. A real snapshot/export
+and separate reconciled broker fills/fees and continuous bar evidence remain
+required before model comparison or live approval.
