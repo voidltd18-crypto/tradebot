@@ -6,7 +6,7 @@ import time as wall
 from collections import defaultdict
 from datetime import timedelta
 from zoneinfo import ZoneInfo
-from .alpaca_history import fetch_page
+from .alpaca_history import fetch_page, SYMBOLS
 from .market_features import floor_at, summarize, vector, fit, stats, END
 from .portfolio import time, number
 
@@ -18,13 +18,13 @@ def digest(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",",":"),
                                      allow_nan=False).encode()).hexdigest()
 
-def validate_cohort(rows, *, frozen=True, end=END):
+def validate_cohort(rows, *, frozen=True, end=END, universe=SYMBOLS):
     if frozen and (len(rows) != 463 or digest(rows) != COHORT_HASH):
         raise ValueError("Frozen cohort mismatch")
     ids, slots = set(), set()
     groups = defaultdict(list)
     for r in rows:
-        floor = floor_at(r,end=end)
+        floor = floor_at(r,end=end,universe=universe)
         ny = time(r["decision_at"]).astimezone(NY)
         slot = r["slot"]
         i = str(r["decision_id"])
@@ -42,8 +42,8 @@ def validate_cohort(rows, *, frozen=True, end=END):
         raise ValueError("Unexpected cohort dates")
     return groups
 
-def fetch_evidence(rows, fetch=fetch_page, sleep=wall.sleep, *, frozen=True, end=END):
-    groups = validate_cohort(rows, frozen=frozen, end=end)
+def fetch_evidence(rows, fetch=fetch_page, sleep=wall.sleep, *, frozen=True, end=END, universe=SYMBOLS):
+    groups = validate_cohort(rows, frozen=frozen, end=end, universe=universe)
     summaries, prices, raw = {}, {}, []
     pages = scanned = 0
     for day, items in sorted(groups.items()):
@@ -84,15 +84,15 @@ def fetch_evidence(rows, fetch=fetch_page, sleep=wall.sleep, *, frozen=True, end
         for r,f in items:
             i,s = str(r["decision_id"]),r["symbol"]
             summaries[i] = summarize(r,[found[(s,f-timedelta(minutes=k))] for k in range(2,17)
-                                        if (s,f-timedelta(minutes=k)) in found],end=end)
+                                        if (s,f-timedelta(minutes=k)) in found],end=end,universe=universe)
             prices[i] = [found.get((s,f+timedelta(minutes=k)),{}).get("o") for k in (1,61)]
     return dict(summaries=summaries,prices=prices,raw=raw,manifest=dict(
         source="alpaca_sip_raw_1Min",cohort_sha256=digest(rows),raw_sha256=digest(raw),
         pages=pages,input_bars=scanned,matched_points=len(raw),complete_pagination=True,
         independent_provider=False,live_availability_verified=False,promotion_eligible=False))
 
-def rederive_rows(rows,evidence,*,frozen=True,end=END):
-    groups=validate_cohort(rows,frozen=frozen,end=end)
+def rederive_rows(rows,evidence,*,frozen=True,end=END,universe=SYMBOLS):
+    groups=validate_cohort(rows,frozen=frozen,end=end,universe=universe)
     ids={str(r["decision_id"]) for r in rows}
     if set(evidence["summaries"]) != ids or set(evidence["prices"]) != ids:
         raise ValueError("Incomplete or unexpected evidence keys")
@@ -111,7 +111,7 @@ def rederive_rows(rows,evidence,*,frozen=True,end=END):
             i=str(r["decision_id"]); summary=evidence["summaries"][i]; x=vector(summary)
             s=r["symbol"]
             keys=[(s,f-timedelta(minutes=k)) for k in range(2,17)]
-            actual=summarize(r,[raw[k] for k in keys if k in raw],end=end)
+            actual=summarize(r,[raw[k] for k in keys if k in raw],end=end,universe=universe)
             if summary!=actual: raise ValueError("Feature summary mismatch")
             consumed.update(k for k in keys if k in raw)
             endpoints=[(s,f+timedelta(minutes=k)) for k in (1,61)]
