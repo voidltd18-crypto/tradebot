@@ -53,7 +53,7 @@ def preview_fixture():
     return scope
 
 
-def test_preview_uses_real_entry_and_planner_code():
+def test_preview_uses_real_entry_and_planner_code(capsys):
     scope = preview_fixture()
     quote_time = datetime.now(UTC).isoformat()
     scan = dict(symbol="AAPL", confidence=.9, quality_score=.12, spread=.0015,
@@ -76,6 +76,9 @@ def test_preview_uses_real_entry_and_planner_code():
     assert rejection["stage"] == "sniper_gate"
     assert "momentum too weak" in rejection["reason"]
     assert rejection["quoteTimestamp"] == quote_time
+    output = capsys.readouterr().out
+    assert "reasons=sniper_gate:1" in output
+    assert "rejected_samples=AAPL:sniper_gate" in output
 
 
 def test_stale_cached_preview_is_hidden():

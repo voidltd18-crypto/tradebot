@@ -55,7 +55,8 @@ def test_other_live_stock_safeguards_still_present():
     assert "can_buy, reason = can_buy_symbol(symbol)" in source
     assert "if PDT_AWARE_MODE_ENABLED and today_buy_count()" in source
     assert "sniper_ok, sniper_reason = sniper_passes(scan)" in source
-    assert "aplus_ok, aplus_reason = a_plus_gate(scan)" in source
+    assert 'else a_plus_gate(scan)' in source
+    assert 'TRADEBOT_SIMPLE_TECH_ENTRY' in source
     assert "if not scan[\"ready_to_buy\"]:" in source
     assert "v17_v2_trade_gate_with_cold_start(scan" in source
     assert "broker_asset = check_from_broker(trading_client, symbol)" in source

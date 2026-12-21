@@ -1341,7 +1341,8 @@ def get_position(symbol: str):
 
 def has_open_order(symbol: str):
     # A broker failure propagates and stops the attempted exit.
-    return bool(open_stock_orders(trading_client, symbol.upper()))
+    from backend.stock_advisory_reads import advisory_broker
+    return bool(open_stock_orders(advisory_broker(trading_client), symbol.upper()))
 
 
 def _persistent_position_peak(symbol: str, client_id: str, observed: float) -> float:
@@ -1393,6 +1394,7 @@ def get_all_positions():
 
             quote_price = 0.0
             spread = 0.0
+            quote = {}
             try:
                 quote = get_quote(symbol)
                 quote_price = quote["mid"]
@@ -1463,6 +1465,9 @@ def get_all_positions():
                     quantity=qty, entry=entry, mark=display_price, stop=stop_price,
                     emergency_stop=emergency_stop_price, trail_active=trailing_active,
                     trail_floor=trail_floor, owned_quantity=owned_quantity,
+                    execution_enabled=LIVE_STOCK_TRIAL and bot_enabled and not emergency_stop,
+                    bid=quote.get("bid") if (portfolio_quote_is_current(quote.get("timestamp"))
+                                            and 0 < quote.get("bid", 0) <= quote.get("ask", 0)) else None,
                 ) if equity_position else None,
                 "trailStartPct": trail_start_pct,
                 "trailGivebackPct": trail_giveback_pct,
@@ -2133,7 +2138,7 @@ def can_buy_symbol(symbol: str):
         return False, (
             "September evidence-qualified stock selection: not approved"
             if TRADEBOT_PERFORMANCE_UNIVERSE_MODE
-            else "two-stock watchlist: automatic stock buys limited to TSLA and SPCX"
+            else "Outside the configured automatic stock entry allowlist"
         )
     if pool is not None and sym not in pool.symbols:
         return False, "Outside the configured Smart Portfolio pool"
@@ -2146,21 +2151,23 @@ def can_buy_symbol(symbol: str):
         return False, f"{sym} locked until tomorrow (MARA daily entries {MARA_DAILY_ENTRY_LIMIT}/{MARA_DAILY_ENTRY_LIMIT})"
     if STRICT_ONE_CYCLE_PER_STOCK_PER_DAY and is_locked_today(sym):
         return False, f"{sym} locked until tomorrow"
+    from backend.stock_advisory_reads import advisory_broker
+    broker = advisory_broker(trading_client)
     try:
-        account = stock_account(trading_client)
+        account = stock_account(broker)
         if min(Decimal(str(account.cash)), Decimal(str(account.buying_power))) < Decimal(str(MIN_ORDER_NOTIONAL)):
             return False, "Insufficient cash or buying power"
         if has_open_order(sym):
             return False, f"{sym} existing open order"
-        if not verify_entry_slot(trading_client):
+        if not verify_entry_slot(broker):
             return False, "Existing open buy order occupies the stock slot"
-        position = stock_position(trading_client, sym)
+        position = stock_position(broker, sym)
     except BrokerStateUnverified as exc:
         return False, str(exc)
     if position is not None and Decimal(str(position.qty)) != 0:
         return False, f"{sym} already holding"
     from backend.v19_stock_crypto_capacity import stock_crypto_capacity
-    capacity = stock_crypto_capacity({}, trading_client, MIN_ORDER_NOTIONAL, pool=pool)
+    capacity = stock_crypto_capacity({}, broker, MIN_ORDER_NOTIONAL, pool=pool)
     if not capacity["availableSlots"]:
         return False, "No stock entry capacity" if "openStockPositions" in capacity else capacity["reason"]
     return True, ""
@@ -2824,8 +2831,9 @@ def v2_forward_shadow_profile(symbol: str, preferred_horizon: int = 24) -> Dict[
 
 
 def v2_symbol_expectancy(symbol: str):
+    from backend.stock_advisory_reads import advisory_cached
     sym = str(symbol or "").upper().strip()
-    closed = closed_trades_from_db(10000) if "closed_trades_from_db" in globals() else []
+    closed = advisory_cached("v2_closed_trades_10000", lambda: closed_trades_from_db(10000)) if "closed_trades_from_db" in globals() else []
     cutoff = datetime.now(UTC) - timedelta(days=V2_LOOKBACK_DAYS)
     rows = []
     for trade in closed:
@@ -2867,6 +2875,10 @@ def v2_symbol_expectancy(symbol: str):
         "symbol": sym, "samples": len(rows), "wins": len(wins), "losses": len(losses), "breakevens": len(breakevens),
         "directionalSamples": directional, "winRate": win_rate, "profitFactor": profit_factor,
         "lookbackDays": V2_LOOKBACK_DAYS, "recent30dSamples": recent_30d,
+        "evidenceFreshness": "NO_RECENT_TRADES" if recent_30d == 0 else "RECENT_TRADES_PRESENT",
+        "undatedSamples": len(rows) - len(dated_rows),
+        "evidenceAttribution": "MIXED_OR_UNVERIFIED_LEGACY_FIFO",
+        "evidenceCostBasis": "LEGACY_RECORDED_PNL_NOT_VERIFIED_NET",
         "recent90dSamples": recent_90d, "oldestSampleAt": oldest_sample,
         "newestSampleAt": newest_sample,
         "expectancyPct": expectancy_pct, "totalPnl": sum(pnls),
@@ -4741,6 +4753,14 @@ def pick_money_mode_stocks(
                 "spread": scan.get("spread"),
                 "quoteTimestamp": scan.get("quoteTimestamp"),
             }
+            if profile is not None and profile.get("evidenceAttribution"):
+                scan_decisions[scan["symbol"]]["historicalEvidence"] = {
+                    key: profile.get(key) for key in (
+                        "samples", "recent30dSamples", "recent90dSamples", "undatedSamples",
+                        "oldestSampleAt", "newestSampleAt", "evidenceFreshness",
+                        "evidenceAttribution", "evidenceCostBasis"
+                    )
+                }
         if persist_decisions:
             if globals().get("SMART_PORTFOLIO") is not None:
                 enqueue_pool_gate_evidence(scan, decision, stage, reason, profile)
@@ -4792,7 +4812,7 @@ def pick_money_mode_stocks(
         if not v2_ok:
             if log_rejections and not v2_profile.get("coldStart"):
                 print(f"V2 SKIP {symbol} | {v2_profile.get('reason')}")
-                print(f"V2 EVIDENCE AUDIT | symbol={symbol} samples={v2_profile.get('samples')} recent30={v2_profile.get('recent30dSamples')} recent90={v2_profile.get('recent90dSamples')} oldest={v2_profile.get('oldestSampleAt')} newest={v2_profile.get('newestSampleAt')} lookback_days={v2_profile.get('lookbackDays')} trading_unchanged=true", flush=True)
+                print(f"V2 EVIDENCE AUDIT | symbol={symbol} samples={v2_profile.get('samples')} recent30={v2_profile.get('recent30dSamples')} recent90={v2_profile.get('recent90dSamples')} oldest={v2_profile.get('oldestSampleAt')} newest={v2_profile.get('newestSampleAt')} lookback_days={v2_profile.get('lookbackDays')} undated={v2_profile.get('undatedSamples')} attribution={v2_profile.get('evidenceAttribution')} costs={v2_profile.get('evidenceCostBasis')} trading_unchanged=true", flush=True)
             stage = "v17_cold_start_gate" if v2_profile.get("coldStart") else "expectancy_gate"
             reason_text = v2_profile.get("coldStartReason") or v2_profile.get("reason", "not approved")
             persist(scan, "REJECTED", stage, reason_text, v2_profile)
@@ -4837,15 +4857,17 @@ def v17_live_entry_gate_pipeline(
     reject.  Read-only callers disable persistence to avoid duplicate learning.
     """
     raw = _prioritize_first_dibs_rows(scans)
-    survivors = pick_money_mode_stocks(
-        raw,
-        approval_decision=approval_decision,
-        approval_stage=approval_stage,
-        approval_reason=approval_reason,
-        persist_decisions=persist_decisions,
-        log_rejections=log_rejections,
-        scan_decisions=scan_decisions,
-    )
+    from backend.stock_advisory_reads import advisory_reads, execution_reads
+    with (execution_reads() if persist_decisions else advisory_reads()):
+        survivors = pick_money_mode_stocks(
+            raw,
+            approval_decision=approval_decision,
+            approval_stage=approval_stage,
+            approval_reason=approval_reason,
+            persist_decisions=persist_decisions,
+            log_rejections=log_rejections,
+            scan_decisions=scan_decisions,
+        )
     if log_summary:
         survivor_symbols = ",".join(str(row.get("symbol") or "") for row in survivors) or "-"
         print(
@@ -4857,23 +4879,25 @@ def v17_live_entry_gate_pipeline(
 
 def evaluate_stock_scan(scans, scan_order, scan_decisions, scan_started_at):
     gate_eligible = []
-    for scan in scans:
-        try:
-            gate_eligible.extend(v17_live_entry_gate_pipeline(
-                [scan], persist_decisions=False, log_rejections=False,
-                scan_decisions=scan_decisions,
-            ))
-        except Exception as exc:
-            scan_decisions[scan["symbol"]] = {
+    from backend.stock_advisory_reads import advisory_reads
+    with advisory_reads():
+        for scan in scans:
+            try:
+                gate_eligible.extend(v17_live_entry_gate_pipeline(
+                    [scan], persist_decisions=False, log_rejections=False,
+                    scan_decisions=scan_decisions,
+                ))
+            except Exception as exc:
+                scan_decisions[scan["symbol"]] = {
+                    "symbol": scan["symbol"], "decision": "REJECTED", "stage": "evaluation_error",
+                    "reason": str(exc) if isinstance(exc, BrokerStateUnverified) else "Entry evaluation failed.",
+                }
+                print(f"STOCK MONITOR ENTRY GATE ERROR {scan['symbol']}: {exc}")
+            decision = scan_decisions.setdefault(scan["symbol"], {
                 "symbol": scan["symbol"], "decision": "REJECTED", "stage": "evaluation_error",
-                "reason": str(exc) if isinstance(exc, BrokerStateUnverified) else "Entry evaluation failed.",
-            }
-            print(f"STOCK MONITOR ENTRY GATE ERROR {scan['symbol']}: {exc}")
-        decision = scan_decisions.setdefault(scan["symbol"], {
-            "symbol": scan["symbol"], "decision": "REJECTED", "stage": "evaluation_error",
-            "reason": "Entry gate returned no decision.",
-        })
-        decision["quoteTimestamp"] = scan["quoteTimestamp"]
+                "reason": "Entry gate returned no decision.",
+            })
+            decision["quoteTimestamp"] = scan["quoteTimestamp"]
     gate_eligible.sort(key=lambda row: (-row["confidence"], -row["quality_score"], row["spread"]))
 
     snapshot = {
@@ -5211,7 +5235,7 @@ def manage_money_mode_positions():
 
         # Opt-in pool positions use the existing verified, profit-only limit sell
         # boundary. No rotation, forced stop or averaging down. Non-pool holdings
-        # (including MARA) keep their unchanged exit rules.
+        # retain their unchanged exit rules; MARA is now part of the approved pool.
         pool = globals().get("SMART_PORTFOLIO")
         if pool is not None and symbol in POOL_SYMBOLS:
             if not (p.get("sellPreview") or {}).get("verifiedBotQuantity"):
@@ -6128,6 +6152,13 @@ def build_v16_portfolio_plan(picks: List[Dict[str, Any]], manual: bool = False, 
         "%s:%s" % (row.get("symbol", "?"), row.get("reasonCode", "UNKNOWN"))
         for row in decisions if row.get("decision") == "REJECTED"
     ][:5]
+    if scan_decisions is not None:
+        for stage, count in plan["entryGateAudit"]["reasonCounts"].items():
+            reason_counts = {**reason_counts, stage: reason_counts.get(stage, 0) + count}
+        rejected_examples = ([
+            "%s:%s" % (row.get("symbol", "?"), row.get("stage", "unknown"))
+            for row in plan["entryGateAudit"]["decisions"]
+        ] + rejected_examples)[:5]
     print(
         "V19 STOCK NO-BUY AUDIT | status=%s gate_eligible=%d order_limit=%d reasons=%s rejected_samples=%s"
         % (
@@ -18653,29 +18684,34 @@ def symbol_reputation_snapshot(force: bool = False) -> Dict[str, Any]:
 def _symbol_reputation_active_cooldown(symbol: str) -> Optional[Dict[str, Any]]:
     if not SQLITE_ENABLED:
         return None
+    conn = None
     try:
-        _symbol_reputation_ensure_table()
+        from backend.stock_advisory_reads import advisory_active
+        if not advisory_active():
+            _symbol_reputation_ensure_table()
         conn = db_connect()
         row = conn.execute(
             "SELECT * FROM symbol_reputation_cooldowns WHERE symbol=? AND active=1",
             (symbol.upper(),),
         ).fetchone()
         if not row:
-            conn.close()
             return None
         item = dict(row)
         expires = datetime.fromisoformat(str(item.get("expires_at")).replace("Z", "+00:00"))
         if expires <= datetime.now(UTC):
-            conn.execute("UPDATE symbol_reputation_cooldowns SET active=0,updated_at=? WHERE symbol=?",
-                         (datetime.now(UTC).isoformat(), symbol.upper()))
-            conn.commit()
-            conn.close()
+            if not advisory_active():
+                conn.execute("UPDATE symbol_reputation_cooldowns SET active=0,updated_at=? WHERE symbol=?",
+                             (datetime.now(UTC).isoformat(), symbol.upper()))
+                conn.commit()
             return None
-        conn.close()
         return item
     except Exception as exc:
         print(f"SYMBOL REPUTATION COOLDOWN READ ERROR {symbol}: {exc}")
         return None
+
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _symbol_reputation_set_cooldown(symbol: str, score: float, reason: str) -> None:
@@ -18735,7 +18771,9 @@ def symbol_reputation_allows_live_buy(symbol: str) -> Tuple[bool, str, Dict[str,
         reason = (f"reputation {score:.1f}/100 ({item.get('label')}); "
                   f"samples={item.get('samples')} win_rate={float(item.get('winRate') or 0):.0%} "
                   f"expectancy={float(item.get('expectancyPct') or 0):.2f}%")
-        _symbol_reputation_set_cooldown(symbol, score, reason)
+        from backend.stock_advisory_reads import advisory_active
+        if not advisory_active():
+            _symbol_reputation_set_cooldown(symbol, score, reason)
         return False, reason, item
     return True, f"reputation passed {score:.1f}/100", item
 
@@ -18784,7 +18822,9 @@ def api_symbol_reputation_summary(request: Request, force: bool = False):
 def api_symbol_reputation_symbol(symbol: str, request: Request):
     verify_api_key(request)
     symbol = symbol.upper().strip()
-    allowed, reason, reputation = symbol_reputation_allows_live_buy(symbol)
+    from backend.stock_advisory_reads import advisory_reads
+    with advisory_reads():
+        allowed, reason, reputation = symbol_reputation_allows_live_buy(symbol)
     return {"ok": True, "symbol": symbol, "allowed": allowed, "reason": reason, "reputation": reputation}
 
 

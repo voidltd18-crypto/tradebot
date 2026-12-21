@@ -133,7 +133,8 @@ def test_capacity_fails_closed(bad):
 def test_broker_asset_and_session_must_be_verified():
     broker = Broker()
     verify_pool_entry_asset_and_session(broker, "META", PoolConfig())
-    for symbol in ("MARA", "MSFT"):
+    verify_pool_entry_asset_and_session(broker, "MARA", PoolConfig())
+    for symbol in ("MSFT", "ORCL"):
         with pytest.raises(ValueError):
             verify_pool_entry_asset_and_session(broker, symbol, PoolConfig())
     broker.asset.fractionable = False
@@ -250,7 +251,8 @@ def test_live_settings_persist_and_validate_without_changing_cap(tmp_path):
     assert updated.weight_pct == Decimal("100") and updated.equity_cap == Decimal(".02")
     assert updated.payload()["maxWeightPct"] == 100
     assert load_pool_config(env) == updated
-    for payload in ({"symbols": ["MARA"], "weightPct": 2}, {"symbols": ["META"], "weightPct": 100.5},
+    assert save_pool_settings(cfg, {"symbols": ["MARA"], "weightPct": 2}, tmp_path / "mara.json").symbols == {"MARA"}
+    for payload in ({"symbols": ["MSFT"], "weightPct": 2}, {"symbols": ["META"], "weightPct": 100.5},
                     {"symbols": ["META"], "weightPct": 0}, {"symbols": ["META"], "weightPct": 1.1},
                     {"symbols": ["META"], "weightPct": "NaN"}):
         with pytest.raises(ValueError):
