@@ -14,7 +14,7 @@ from .alpaca_history import SYMBOLS
 from .market_features import START, END
 from .spaced_training import SLOTS, validate_cohort
 
-def reconstruct(paths):
+def reconstruct(paths, *, end=END):
     ny_zone=ZoneInfo("America/New_York")
     eligible=[]
     for path in sorted(paths):
@@ -25,7 +25,7 @@ def reconstruct(paths):
                 v=json.loads(record[3])
                 if len(v)<11: raise ValueError("Invalid scanner row")
                 t=time(v[1])
-                if not START<=t<END: continue
+                if not START<=t<end: continue
                 ny=t.astimezone(ny_zone)
                 if v[2] not in SYMBOLS or v[3] not in ("APPROVED","REJECTED") or ny.weekday()>=5: continue
                 m=ny.hour*60+ny.minute
