@@ -15,14 +15,14 @@ END=time("2026-09-01T00:00:00Z")
 NAMES=("intercept","return_5m_pp","return_14m_pp","range_pp","range_position")
 COSTS=(.1,.2,.5)
 
-def floor_at(row, *, end=END):
+def floor_at(row, *, end=END, universe=SYMBOLS):
     t=time(row["decision_at"]).astimezone(timezone.utc)
-    if not START<=t<end or row["symbol"] not in SYMBOLS: raise ValueError("Outside training cohort")
+    if not START<=t<end or row["symbol"] not in universe: raise ValueError("Outside training cohort")
     return t.replace(second=0,microsecond=0)
 
-def summarize(row,bars, *, end=END):
+def summarize(row,bars, *, end=END, universe=SYMBOLS):
     """Exact 15-minute window ending at floor-2; last close >=1 minute old."""
-    floor=floor_at(row,end=end); first=floor-timedelta(minutes=16); last=floor-timedelta(minutes=2)
+    floor=floor_at(row,end=end,universe=universe); first=floor-timedelta(minutes=16); last=floor-timedelta(minutes=2)
     found={}
     for b in bars:
         t=time(b["t"])
