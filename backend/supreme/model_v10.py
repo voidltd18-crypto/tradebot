@@ -49,10 +49,12 @@ def sql(a,b):
  CROSS JOIN (VALUES {syms}) stocks(s) WHERE extract(isodow FROM d) <= 5
  ), refs AS (
  SELECT g.t,g.s,jsonb_build_array({fields}) AS r FROM grid g
- LEFT JOIN {table} b ON b.sha256='{sha}' AND b.symbol=g.s
- AND b.bar_at >= '{a}'::timestamptz AND b.bar_at < '{b}'::timestamptz
- AND (b.bar_at BETWEEN g.t-interval '31 minutes' AND g.t-interval '2 minutes'
- OR b.bar_at IN (g.t+interval '1 minute',g.t+interval '61 minutes'))
+ LEFT JOIN LATERAL (
+ SELECT bar_at,open,high,low,close,volume FROM {table} b
+ WHERE b.sha256='{sha}' AND b.symbol=g.s
+ AND b.bar_at BETWEEN g.t-interval '31 minutes' AND g.t+interval '61 minutes'
+ AND b.bar_at >= '{a}'::timestamptz AND b.bar_at < '{b}'::timestamptz OFFSET 0
+ ) b ON true
  GROUP BY g.t,g.s)
  SELECT (t AT TIME ZONE 'America/New_York')::date::text AS day,jsonb_agg(r ORDER BY t,s) AS refs
  FROM refs GROUP BY 1 ORDER BY 1"""
