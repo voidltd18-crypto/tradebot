@@ -840,9 +840,12 @@ def a_plus_gate(scan: Dict[str, Any]):
         return True, "A+ gate off"
 
     symbol = scan.get("symbol", "")
-    blacklisted, reason = is_temp_blacklisted(symbol)
-    if blacklisted:
-        return False, f"blacklisted: {reason}"
+    # V19.2: original Smart Portfolio ignores past-trade blacklists.
+    # Current market signal thresholds and account safety still apply.
+    if globals().get("SMART_PORTFOLIO") is None:
+        blacklisted, reason = is_temp_blacklisted(symbol)
+        if blacklisted:
+            return False, f"blacklisted: {reason}"
 
     confidence = float(scan.get("confidence", 0.0))
     quality = float(scan.get("quality_score", scan.get("qualityScore", 0.0)))
@@ -1585,6 +1588,9 @@ def update_stock_memory_from_sell(symbol: str, pnl: float, pnl_pct: float, order
 
 
 def memory_multiplier(symbol: str):
+    # V19.2: no historical trade-performance boost or penalty in live pool confidence.
+    if globals().get("SMART_PORTFOLIO") is not None:
+        return 1.0
     # Legacy stock_memory.json has no timestamps: never trust SPCX pre-IPO history.
     # Post-IPO evidence still contributes through symbol_reputation_snapshot.
     if str(symbol or "").upper() == "SPCX":
@@ -4808,7 +4814,16 @@ def pick_money_mode_stocks(
         if not scan["ready_to_buy"]:
             persist(scan, "REJECTED", "trigger_gate", "entry trigger not ready")
             continue
-        v2_ok, v2_profile = v17_v2_trade_gate_with_cold_start(scan, log_decision=log_rejections)
+        # V19.2: prior realised trade outcomes are not an entry requirement for
+        # the original live Smart Portfolio; preserve the legacy mode unchanged.
+        if globals().get("SMART_PORTFOLIO") is not None:
+            v2_ok, v2_profile = True, {
+                "approved": True, "historicalGateApplied": False,
+                "historicalApproved": None, "coldStart": False,
+                "reason": "Past trade outcomes report-only; current entry gates passed",
+            }
+        else:
+            v2_ok, v2_profile = v17_v2_trade_gate_with_cold_start(scan, log_decision=log_rejections)
         if not v2_ok:
             if log_rejections and not v2_profile.get("coldStart"):
                 print(f"V2 SKIP {symbol} | {v2_profile.get('reason')}")
@@ -4822,7 +4837,9 @@ def pick_money_mode_stocks(
             scan,
             approval_decision,
             approval_stage,
-            approval_reason,
+            ("current entry gates passed; historical trade outcomes report-only"
+             if v2_profile.get("historicalGateApplied") is False and approval_reason == "all V2 gates passed"
+             else approval_reason),
             v2_profile,
         )
         candidates.append(scan)
@@ -4830,6 +4847,8 @@ def pick_money_mode_stocks(
     if log_rejections:
         breakdown = ",".join(f"{key}:{value}" for key, value in sorted(gate_counts.items())) or "none"
         print(f"V17 ENTRY GATE BREAKDOWN | scanned={len(scans)} {breakdown}", flush=True)
+        if globals().get("SMART_PORTFOLIO") is not None:
+            print("V19.2 STOCK ENTRY POLICY | historical_trade_performance=report_only current_market_gates=active risk_controls=unchanged", flush=True)
         from backend.v19_stock_account_gate_audit import account_block_summary
         account_audit = account_block_summary(account_gate_blocks)
         print(f"V19 STOCK ACCOUNT GATE AUDIT | scanned={len(scans)} blocked={account_audit['total']} categories={account_audit['summary']} trading_unchanged=true", flush=True)
@@ -5514,17 +5533,20 @@ def _v16_factor_breakdown(scan: Dict[str, Any]) -> Dict[str, Any]:
     volatility_quality = _v16_clamp(0.48 + movement_score * 0.35 - noise_penalty * 0.18 - drawdown_penalty * 0.30)
 
     historical_edge = 0.50
-    symbol = str(scan.get("symbol") or "").upper().strip()
-    try:
-        reputation = symbol_reputation_snapshot(force=False).get(symbol) or {}
-        samples = int(reputation.get("samples") or 0)
-        rep_score = float(reputation.get("score") or 0.5)
-        sample_weight = min(1.0, samples / 20.0)
-        historical_edge = _v16_clamp(0.5 * (1.0 - sample_weight) + rep_score * sample_weight)
-    except Exception:
-        history = scan.get("optimiserDecision") or {}
-        history_mult = max(0.65, min(1.25, float(history.get("multiplier") or 1.0)))
-        historical_edge = _v16_clamp((history_mult - 0.65) / 0.60)
+    # Neutral constant preserves score scale without letting past trade results
+    # boost or penalize original Smart Portfolio candidates.
+    if globals().get("SMART_PORTFOLIO") is None:
+        symbol = str(scan.get("symbol") or "").upper().strip()
+        try:
+            reputation = symbol_reputation_snapshot(force=False).get(symbol) or {}
+            samples = int(reputation.get("samples") or 0)
+            rep_score = float(reputation.get("score") or 0.5)
+            sample_weight = min(1.0, samples / 20.0)
+            historical_edge = _v16_clamp(0.5 * (1.0 - sample_weight) + rep_score * sample_weight)
+        except Exception:
+            history = scan.get("optimiserDecision") or {}
+            history_mult = max(0.65, min(1.25, float(history.get("multiplier") or 1.0)))
+            historical_edge = _v16_clamp((history_mult - 0.65) / 0.60)
 
     regime_text = str(scan.get("market_regime") or scan.get("marketRegime") or "UNKNOWN").upper()
     if "BULL" in regime_text or "RISK_ON" in regime_text:
@@ -5546,6 +5568,7 @@ def _v16_factor_breakdown(scan: Dict[str, Any]) -> Dict[str, Any]:
     final = _v16_clamp((base * 0.82) + (validation * 0.18))
     return {
         "version": "V16.5", "source": "LIVE_MARKET_DATA",
+        "historicalEdgeApplied": globals().get("SMART_PORTFOLIO") is None,
         "values": {key: round(value, 6) for key, value in values.items()},
         "weights": weights, "weighted": weighted, "validation": round(validation, 6),
         "final": round(final, 6), "regime": regime_text,
@@ -18743,6 +18766,11 @@ def _symbol_reputation_set_cooldown(symbol: str, score: float, reason: str) -> N
 
 def symbol_reputation_allows_live_buy(symbol: str) -> Tuple[bool, str, Dict[str, Any]]:
     symbol = str(symbol or "").upper().strip()
+    # V19.2: reputation and historical cooldowns are report-only for Smart Portfolio.
+    if globals().get("SMART_PORTFOLIO") is not None:
+        return True, "historical reputation and cooldowns report-only", {
+            "symbol": symbol, "label": "REPORT_ONLY", "legacyReputationVeto": False
+        }
     # In the explicit TSLA/SPCX trading mode, do not apply legacy reputation
     # history or persisted five-day cooldowns to these two approved tickers.
     # Keep every separate broker, PDT, entry-signal and order-size safeguard.
@@ -18792,6 +18820,7 @@ def symbol_reputation_summary(force: bool = False) -> Dict[str, Any]:
             conn.close()
         except Exception as exc:
             print(f"SYMBOL REPUTATION SUMMARY ERROR: {exc}")
+    report_only = globals().get("SMART_PORTFOLIO") is not None
     return {
         "ok": True,
         "version": "V10.5",
@@ -18801,14 +18830,16 @@ def symbol_reputation_summary(force: bool = False) -> Dict[str, Any]:
         "cooldownDays": SYMBOL_REPUTATION_COOLDOWN_DAYS,
         "summary": {
             "symbols": len(items),
-            "blocked": sum(1 for x in items if x.get("mature") and float(x.get("score") or 0) < SYMBOL_REPUTATION_BLOCK_SCORE),
+            "blocked": 0 if report_only else sum(1 for x in items if x.get("mature") and float(x.get("score") or 0) < SYMBOL_REPUTATION_BLOCK_SCORE),
             "strong": sum(1 for x in items if float(x.get("score") or 0) >= 70),
             "learning": sum(1 for x in items if not x.get("mature")),
-            "activeCooldowns": len(cooldowns),
+            "activeCooldowns": 0 if report_only else len(cooldowns),
         },
         "symbols": items,
-        "cooldowns": cooldowns,
-        "liveGateActive": True,
+        "cooldowns": [] if report_only else cooldowns,
+        "historicalCooldowns": cooldowns if report_only else [],
+        "liveGateActive": SYMBOL_REPUTATION_ENABLED and not report_only,
+        "historicalMode": "REPORT_ONLY" if report_only else "LEGACY",
     }
 
 
