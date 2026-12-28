@@ -221,9 +221,10 @@ def log_smart_portfolio_mode():
               (settings["stockLimit"], settings["weightPct"], settings["equityCapPct"],
                settings["executionEnabled"]), flush=True)
 
-# V20 broad-market research runs independently of live entries and exits.
+# V20 radar remains a read-only data worker; only the existing stock engine may submit orders.
 from backend.v20_market_intelligence import MarketRadar as _MarketRadar
 _v20_radar = _MarketRadar(_legacy.API_KEY, _legacy.API_SECRET, _legacy.PAPER)
+_legacy._v20_radar_snapshot = _v20_radar.snapshot
 
 @app.on_event("startup")
 def start_market_intelligence():
@@ -238,4 +239,14 @@ def stop_market_intelligence():
 @app.get("/v20/market-intelligence")
 def market_intelligence(request: Request):
     _legacy.verify_api_key(request)
-    return _v20_radar.snapshot()
+    result = _v20_radar.snapshot()
+    admitted = set(_legacy.v20_entry_symbols())
+    settings = _smart_portfolio_settings_payload()
+    import os
+    enabled = bool(settings.get("executionEnabled") and settings.get("symbols") and not _legacy.manual_override
+        and os.getenv("TRADEBOT_V20_RADAR_AUTO_ENTRY_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+        and not (_legacy.TRADEBOT_TWO_STOCK_MODE and not _legacy.TRADEBOT_PERFORMANCE_UNIVERSE_MODE))
+    return {**result, "automaticEntryEnabled": enabled,
+            "entryScanSymbols": sorted(admitted),
+            "rows": [{**row, "entryStatus": "ENTRY_EVALUATION" if enabled and row["symbol"] in admitted else "RESEARCH_ONLY"}
+                     for row in result.get("rows", [])]}

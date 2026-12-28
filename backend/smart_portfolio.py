@@ -202,14 +202,19 @@ def pool_capacity(broker, config, min_notional):
     return payload
 
 
-def verify_pool_entry_asset_and_session(broker, symbol, config):
-    if symbol not in config.symbols:
-        raise ValueError("BUY BLOCKED | outside Smart Portfolio pool")
+def verify_pool_entry_asset_and_session(broker, symbol, config, *, market_admitted=False):
+    if symbol not in config.symbols and (market_admitted is not True or not config.symbols):
+        raise ValueError("BUY BLOCKED | outside Smart Portfolio pool and fresh V20 admission")
     asset = broker.get_asset(symbol)
     if (getattr(asset.asset_class, "value", asset.asset_class) != "us_equity"
             or getattr(asset.status, "value", asset.status) != "active"
             or asset.tradable is not True or asset.fractionable is not True):
         raise ValueError("BUY BLOCKED | asset not verified as active fractional US equity")
+    if market_admitted:
+        from backend.v20_entry_admission import verify_discovery_asset
+        if getattr(asset, "symbol", None) != symbol:
+            raise ValueError("BUY BLOCKED | V20 broker asset symbol mismatch")
+        verify_discovery_asset(asset)
     if broker.get_clock().is_open is not True:
         raise ValueError("BUY BLOCKED | broker regular market session closed")
 

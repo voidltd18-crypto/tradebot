@@ -99,6 +99,7 @@ class MarketRadar:
         self.get = getter or self._get
         self.now = now or (lambda: datetime.now(UTC))
         self.assets = {}
+        self.fractionable = set()
         self.assets_at = None
         self.cursor = 0
         self.sweep = 0
@@ -147,6 +148,7 @@ class MarketRadar:
                 assets = dict(eligible_assets(data))
                 if assets:
                     self.assets, self.assets_at = assets, now
+                    self.fractionable = {a.get("symbol") for a in data if isinstance(a,dict) and a.get("fractionable") is True and a.get("symbol") in assets}
                     self.cursor = self.sweep = 0
         if not self.assets or self.assets_at is None or now-self.assets_at > timedelta(hours=24):
             return {'status':'unverified','rows':[], 'errors':errors+['No verified asset inventory']}
@@ -186,6 +188,7 @@ class MarketRadar:
             for sym in batch:
                 row = score_snapshot(sym,data.get(sym),self.now(),self.assets[sym],sources[sym])
                 if row:
+                    row["brokerFractionable"] = sym in self.fractionable
                     ranked.append(row)
         # Count only snapshots actually returned; do not claim absent symbols covered.
         self.cursor += len(rotated)

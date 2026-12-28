@@ -25,12 +25,12 @@ function MarketRadar({ radar }: { radar?: any }) {
   if (!radar) return null;
   const rows = Array.isArray(radar.rows) ? radar.rows : [];
   return <Card title="V20 · Market Intelligence" wide className="decision-card">
-    <p className="muted">Market-wide research shortlist only. Existing automatic stock entries are unchanged. Not a buy signal.</p>
+    <p className="muted">{radar.automaticEntryEnabled ? "Market-wide discovery feeds the existing automatic entry gates. Shortlisting alone never submits an order." : "Market-wide research shortlist. Automatic discovery entries are not enabled."}</p>
     <p className="muted">{radar.updatedAt ? new Date(radar.updatedAt).toLocaleTimeString("en-GB", {timeZone:"Europe/London"}) + " UK · " : ""}{String(radar.status || "waiting").replaceAll("_", " ")} · {radar.snapshotCount ?? 0}/{radar.requestedCount ?? 0} snapshots returned this scan · {radar.universeSize ?? 0} assets in rotating inventory · IEX quotes</p>
     {Array.isArray(radar.errors) && radar.errors.length > 0 && <p className="muted">Data limitations: {radar.errors.join("; ")}</p>}
     {rows.length ? <div className="table-wrap"><table className="compact-table">
       <thead><tr><th>Stock</th><th>Price</th><th>Today</th><th>Rank score</th><th>Why shortlisted / related news</th></tr></thead>
-      <tbody>{rows.map((r:any) => <tr key={r.symbol}><td><b>{r.symbol}</b><br/><small>{r.name}</small></td><td>${Number(r.price).toFixed(2)}</td><td>{Number(r.changePct).toFixed(2)}%</td><td>{r.score}</td><td>{r.reason}<br/><small>Quote: {new Date(r.quoteTimestamp).toLocaleTimeString("en-GB", {timeZone:"Europe/London"})} UK</small>{r.news?.map((n:any,i:number) => <div key={i}><small>{n.source}: {n.headline}</small></div>)}</td></tr>)}</tbody>
+      <tbody>{rows.map((r:any) => <tr key={r.symbol}><td><b>{r.symbol}</b><br/><small>{r.name}</small><br/><small>{r.entryStatus === "ENTRY_EVALUATION" ? "Entry evaluation" : "Research only"}</small></td><td>${Number(r.price).toFixed(2)}</td><td>{Number(r.changePct).toFixed(2)}%</td><td>{r.score}</td><td>{r.reason}<br/><small>Quote: {new Date(r.quoteTimestamp).toLocaleTimeString("en-GB", {timeZone:"Europe/London"})} UK</small>{r.news?.map((n:any,i:number) => <div key={i}><small>{n.source}: {n.headline}</small></div>)}</td></tr>)}</tbody>
     </table></div> : <p className="muted">No current qualifying research candidates. Waiting for fresh market data.</p>}
   </Card>;
 }
@@ -54,7 +54,7 @@ function EntryGateDiagnostics({ symbols, scan, marketOpen }: {
     (b.confidence ?? 0) - (a.confidence ?? 0) || (b.quality ?? 0) - (a.quality ?? 0));
   const visible = showAll ? watchlist : watchlist.filter(row => opportunity(row) !== "RED" || row.stage === "scan" || row.stage === "evaluation_error");
   return <Card title="Stock Opportunities" wide className="decision-card">
-    <p className="muted">Green passed the latest scan’s entry gates. Amber is waiting for an entry trigger. Orders are disabled.</p>
+    <p className="muted">Green passed the latest scan’s entry gates. Amber is waiting for an entry trigger. Orders still require portfolio, broker and final safety checks.</p>
     {!marketOpen && <p className="muted">Waiting for an open market confirmed by Alpaca.</p>}
     {marketOpen && !scan && <p className="muted">Waiting for the first scan of this session.</p>}
     {scan && <p className="muted">

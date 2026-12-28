@@ -2126,12 +2126,27 @@ if "ORCL" in TECH_GIANT_STOCK_ALLOWED:
     TECH_GIANT_STOCK_ALLOWED = (TECH_GIANT_STOCK_ALLOWED - {"ORCL"}) | {"SPCX"}
 
 
+def v20_entry_symbols():
+    """Cache-only admission; the radar cannot change configured pool settings."""
+    from backend.v20_entry_admission import discoverable_symbols
+    pool = globals().get("SMART_PORTFOLIO")
+    radar = globals().get("_v20_radar_snapshot")
+    if pool is None or not callable(radar) or (TRADEBOT_TWO_STOCK_MODE and not TRADEBOT_PERFORMANCE_UNIVERSE_MODE):
+        return ()
+    if os.getenv("TRADEBOT_V20_RADAR_AUTO_ENTRY_ENABLED", "true").lower() not in ("1", "true", "yes", "on"):
+        return ()
+    try:
+        return discoverable_symbols(radar(), configured_symbols=pool.symbols,
+            excluded_symbols=POOL_SYMBOLS | TECH_GIANT_STOCK_POOL | set(globals().get("BLOCKED_WEAK_TICKERS", ())), enabled=True)
+    except Exception:
+        return ()
+
+
 def two_stock_buy_allowed(symbol: str) -> bool:
     sym = str(symbol or "").upper().strip()
     if sym not in TECH_GIANT_STOCK_ALLOWED:
-        return False
-    # Tech-only selection replaces the legacy September/two-stock symbol pool.
-    # All downstream confidence, risk, daily-lock and position gates remain active.
+        dynamic = globals().get("v20_entry_symbols")
+        return bool(callable(dynamic) and sym in dynamic())
     return True
 
 
@@ -2146,8 +2161,8 @@ def can_buy_symbol(symbol: str):
             if TRADEBOT_PERFORMANCE_UNIVERSE_MODE
             else "Outside the configured automatic stock entry allowlist"
         )
-    if pool is not None and sym not in pool.symbols:
-        return False, "Outside the configured Smart Portfolio pool"
+    if pool is not None and sym not in pool.symbols and sym not in v20_entry_symbols():
+        return False, "Outside the configured Smart Portfolio pool and current V20 shortlist"
     if pool is not None and today_symbol_buy_count(sym) >= 1:
         return False, f"{sym} already bought today (Smart Portfolio daily lock)"
     # MARA: one successful buy per trading day, even if the position is sold
@@ -2246,8 +2261,6 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
     pool = globals().get("SMART_PORTFOLIO")
     if TRADEBOT_STOCK_BUYS_PAUSED:
         raise ValueError("BUY BLOCKED | stock buys paused pending two-stock validation")
-    if str(symbol or "").upper().strip() not in TECH_GIANT_STOCK_ALLOWED:
-        raise ValueError("BUY BLOCKED | stock outside tech-giants-only allowlist")
     if not two_stock_buy_allowed(symbol):
         raise ValueError("BUY BLOCKED | stock outside approved selection universe")
     if str(symbol or "").upper().strip() == "SPCX" or (TRADEBOT_TWO_STOCK_MODE and not TRADEBOT_PERFORMANCE_UNIVERSE_MODE):
@@ -2262,10 +2275,20 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
     if not eligible:
         raise ValueError(f"BUY BLOCKED | {gate_reason}")
     account = stock_account(trading_client)
+    dynamic_entry = pool is not None and symbol not in pool.symbols
     if pool is not None:
         if not scan or not portfolio_quote_is_current(scan.get("quoteTimestamp")):
             raise ValueError("BUY BLOCKED | Smart Portfolio scan is stale or unavailable")
-        verify_pool_entry_asset_and_session(trading_client, symbol, pool)
+        if dynamic_entry:
+            from backend.v20_entry_admission import verify_discovery_quote, verify_no_daily_discovery_fill
+            if symbol not in v20_entry_symbols() or scan.get("symbol") != symbol:
+                raise ValueError("BUY BLOCKED | V20 candidate or scan no longer current")
+            verify_discovery_quote({"bid": scan.get("bid"), "ask": scan.get("ask"), "timestamp": scan.get("quoteTimestamp")})
+            verify_no_daily_discovery_fill(trading_client, symbol)
+        if dynamic_entry:
+            verify_pool_entry_asset_and_session(trading_client, symbol, pool, market_admitted=True)
+        else:
+            verify_pool_entry_asset_and_session(trading_client, symbol, pool)
         notional_amount = pool_target_notional(smart_portfolio_available_cash(account), notional_amount, weight_pct=pool.weight_pct)
     stop_distance_pct = stock_buy_stop_distance_pct(symbol)
     notional_amount = cap_stock_buy_notional(
@@ -2281,7 +2304,9 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
         raise RuntimeError("TradeBot is read-only. Broker orders are disabled.")
     if not bot_enabled or emergency_stop:
         raise RuntimeError("BUY BLOCKED | trading paused or emergency stop active")
-    get_quote(symbol, require_fresh=True)
+    checked_quote = get_quote(symbol, require_fresh=True)
+    if dynamic_entry:
+        verify_discovery_quote(checked_quote)
     def check_entry_capacity():
         if not verify_entry_slot(trading_client) or ai_position_capacity_payload().get("availableSlots", 0) <= 0:
             return False
@@ -2289,6 +2314,8 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
             return True
         try:
             if globals().get("SMART_PORTFOLIO") != pool:
+                return False
+            if dynamic_entry and symbol not in v20_entry_symbols():
                 return False
             current = stock_account(trading_client)
             requested = pool_target_notional(smart_portfolio_available_cash(current), notional_amount, weight_pct=pool.weight_pct)
@@ -2309,10 +2336,16 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
         symbol=symbol, notional=round(notional_amount, 2), side=OrderSide.BUY,
         time_in_force=TimeInForce.DAY, client_order_id=client_order_id,
     )
-    get_quote(symbol, require_fresh=True)
+    checked_quote = get_quote(symbol, require_fresh=True)
+    if dynamic_entry:
+        if symbol not in v20_entry_symbols() or globals().get("SMART_PORTFOLIO") != pool:
+            raise ValueError("BUY BLOCKED | V20 admission changed before submission")
+        verify_discovery_quote(checked_quote)
     if not bot_enabled or emergency_stop or emergency_latched(db_connect):
         raise RuntimeError("BUY BLOCKED | trading paused or emergency stop active")
     trading_client.submit_order(order)
+    if dynamic_entry:
+        print(f"V20 DISCOVERY BUY SUBMITTED | symbol={symbol} notional={notional_amount:.2f} broker_ack_not_fill=true", flush=True)
     if AI_RISK_ENGINE_ENABLED and scan:
         try:
             _ai_risk_save_profile(_ai_risk_build_profile(scan), float(scan.get("price") or 0.0))
@@ -4781,6 +4814,14 @@ def pick_money_mode_stocks(
             account_gate_blocks.append((symbol, reason))
             persist(scan, "REJECTED", "account_gate", reason)
             continue
+        pool = globals().get("SMART_PORTFOLIO")
+        if pool is not None and hasattr(pool, "symbols") and symbol not in pool.symbols:
+            from backend.v20_entry_admission import verify_discovery_quote
+            try:
+                verify_discovery_quote({"bid": scan.get("bid"), "ask": scan.get("ask"), "timestamp": scan.get("quoteTimestamp")})
+            except ValueError as exc:
+                persist(scan, "REJECTED", "v20_quote_gate", str(exc))
+                continue
         if PDT_AWARE_MODE_ENABLED and today_buy_count() >= MAX_NEW_BUYS_PER_DAY_PDT_AWARE:
             persist(scan, "REJECTED", "pdt_gate", "maximum new buys for today reached")
             continue
@@ -5253,10 +5294,11 @@ def manage_money_mode_positions():
             continue
 
         # Opt-in pool positions use the existing verified, profit-only limit sell
-        # boundary. No rotation, forced stop or averaging down. Non-pool holdings
-        # retain their unchanged exit rules; MARA is now part of the approved pool.
+        # boundary. All verified bot-owned stocks use this rule, even if a V20
+        # discovery leaves the shortlist or the feature is disabled. Manual or
+        # unverified positions must never enter the automatic sell path.
         pool = globals().get("SMART_PORTFOLIO")
-        if pool is not None and symbol in POOL_SYMBOLS:
+        if pool is not None:
             if not (p.get("sellPreview") or {}).get("verifiedBotQuantity"):
                 continue
             if Decimal(str(price)) < Decimal(str(entry)) * (Decimal("1.02") + ROUND_TRIP_COST_ALLOWANCE):
@@ -11006,7 +11048,8 @@ def get_status():
     payload["statusPayloadMode"] = "compact-live-cache"
     payload["cryptoMonitoringEnabled"] = CRYPTO_ENABLED
     payload["orderExecutionEnabled"] = LIVE_STOCK_TRIAL and bot_enabled and not emergency_stop
-    payload["approvedStockSymbols"] = sorted(TECH_GIANT_STOCK_ALLOWED)
+    payload["approvedStockSymbols"] = sorted(TECH_GIANT_STOCK_ALLOWED | set(v20_entry_symbols()))
+    payload["v20DiscoveryEntrySymbols"] = list(v20_entry_symbols())
     payload["fullHistoryAvailableFrom"] = "/reports"
     payload["statusCacheReady"] = isinstance(payload.get("account"), dict)
 
@@ -11996,12 +12039,15 @@ def run_bot_loop():
                 scan_started_at = datetime.now(UTC)
                 scan_decisions = {}
                 preferred_scan_symbol = _first_dibs_symbol()
-                # Always evaluate the complete approved tech pool; legacy September
-                # and two-stock modes must not silently narrow the live scan to one.
+                # Preserve the configured core scan and prepend a bounded, fresh
+                # V20 discovery set. All symbols run the same live gate pipeline.
                 scan_order = sorted(
                     TECH_GIANT_STOCK_ALLOWED,
                     key=lambda sym: (0 if preferred_scan_symbol and sym == preferred_scan_symbol else 1, sym),
                 )
+                discovery_scan = v20_entry_symbols()
+                scan_order = list(discovery_scan) + [sym for sym in scan_order if sym not in discovery_scan]
+                print("V20 LIVE ENTRY SCAN | discovery=%s core=%s total=%s" % (",".join(discovery_scan) or "none", len(TECH_GIANT_STOCK_ALLOWED), len(scan_order)), flush=True)
                 for symbol in scan_order:
                     try:
                         scan = compute_scan(symbol)
