@@ -32,6 +32,7 @@ from backend.smart_portfolio import (
 )
 from backend.stock_broker_state import STOCK_QUOTE_MAX_AGE_SECONDS
 from backend.stock_sell_preview import stock_sell_preview
+from backend.position_entry_score import init_entry_score_schema, record_entry_score, read_verified_entry_score
 from backend.stock_exit_reservation import emergency_latched, latch_emergency, recover_exits, reserve_exit
 from backend.stock_exit_reservation import set_stock_trial_paused, stock_trial_paused, stock_trial_progress
 from backend.stock_ownership import (
@@ -595,6 +596,7 @@ latest_status: Dict[str, Any] = {}
 _STATUS_LOCK = threading.RLock()
 _dashboard_market_snapshot = None
 _dashboard_pool_cash_snapshot = None
+_dashboard_entry_scores = {}
 _pool_full_status_event = threading.Event()
 _pool_full_status_lock = threading.Lock()
 _pool_full_status_scans = []
@@ -1331,6 +1333,12 @@ def refresh_dashboard_pool_cash():
             elapsed = time.monotonic() - started
             with _STATUS_LOCK:
                 _dashboard_pool_cash_snapshot = snapshot
+                if snapshot.get("ok"):
+                    observed = {p["symbol"]: p for p in snapshot.get("positionDetails", [])}
+                    for symbol, evidence in list(_dashboard_entry_scores.items()):
+                        position = observed.get(symbol)
+                        if not position or position.get("qty") != evidence["qty"] or position.get("entry") != evidence["entry"]:
+                            _dashboard_entry_scores.pop(symbol, None)
             state = "ready" if snapshot.get("ok") else snapshot.get("reason", "unavailable")
             if state != last_state or time.monotonic() - last_log >= 60:
                 if snapshot.get("ok"):
@@ -1439,6 +1447,26 @@ def get_all_positions():
             asset_class = getattr(pos, "asset_class", None)
             equity_position = str(asset_class).lower() in {"us_equity", "assetclass.us_equity"}
             holding = verified_stock_holding(db_connect, trading_client, symbol) if equity_position else None
+            # Reuse the existing broker ownership verification; never query Alpaca
+            # again for display-only entry evidence or delay the fast balance worker.
+            if equity_position:
+                evidence = None
+                if holding and holding[0] == Decimal(str(pos.qty)):
+                    try:
+                        score = read_verified_entry_score(db_connect, symbol, holding[1])
+                        if score is not None:
+                            evidence = {"qty": qty, "entry": entry, "score": score,
+                                        "verifiedMonotonic": time.monotonic()}
+                    except Exception:
+                        pass
+                with _STATUS_LOCK:
+                    if evidence is None:
+                        _dashboard_entry_scores.pop(symbol, None)
+                    else:
+                        previous = _dashboard_entry_scores.get(symbol)
+                        _dashboard_entry_scores[symbol] = evidence
+                        if not previous or previous.get("score") != evidence["score"]:
+                            print(f"V21.3 ENTRY SCORE VERIFIED | symbol={symbol} score={score['portfolioScore']:.3f} confidence={score['confidence']:.2f} source={score['source']}", flush=True)
             owned_quantity = None
             if holding and holding[0] == Decimal(str(pos.qty)):
                 owned_quantity, client_id = holding
@@ -2280,7 +2308,7 @@ def smart_portfolio_available_cash(account):
     return protected_pool_cash(account, reserve, max(CASH_BUFFER, FULL_BUY_CASH_BUFFER))
 
 
-def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", scan: Optional[Dict[str, Any]] = None):
+def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", scan: Optional[Dict[str, Any]] = None, *, entry_score=None, entry_confidence=None):
     pool = globals().get("SMART_PORTFOLIO")
     if TRADEBOT_STOCK_BUYS_PAUSED:
         raise ValueError("BUY BLOCKED | stock buys paused pending two-stock validation")
@@ -2379,6 +2407,12 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
     if not bot_enabled or emergency_stop or emergency_latched(db_connect):
         raise RuntimeError("BUY BLOCKED | trading paused or emergency stop active")
     trading_client.submit_order(order)
+    # Presentation-only; a logging failure cannot turn an acknowledged order into a failed buy.
+    if entry_score is not None and entry_confidence is not None:
+        try:
+            record_entry_score(SQLITE_DB_FILE, client_order_id, symbol, entry_score, entry_confidence)
+        except Exception:
+            print(f"ENTRY SCORE RECORD UNAVAILABLE | symbol={symbol}", flush=True)
     if pool is not None and pool.adaptive:
         print(f"V21 ADAPTIVE BUY SUBMITTED | symbol={symbol} notional={notional_amount:.2f} cap_pct={float(pool.equity_cap*100):.1f} multiplier={sizing['multiplier']:.4f} broker_ack_not_fill=true", flush=True)
     if dynamic_entry:
@@ -6556,7 +6590,8 @@ def money_mode_buy(scans, manual=False):
         confidence, label = calculate_confidence(c)
         reason = f"{'MANUAL' if manual else 'AUTO'} V16 PORTFOLIO #{allocation.get('rank', bought + 1)} {label} BUY"
         try:
-            notional = market_buy_notional(symbol, notional, reason=reason, scan=c)
+            notional = market_buy_notional(symbol, notional, reason=reason, scan=c,
+                                          entry_score=allocation.get("portfolioScore"), entry_confidence=confidence)
             v174_final_gate_last_event.clear()
             v174_final_gate_last_event.update({
                 "type": "BUY_SENT",
@@ -7090,6 +7125,7 @@ def _init_db_impl():
 
     conn = db_connect()
     init_stock_ownership(conn)
+    init_entry_score_schema(conn)
     cur = conn.cursor()
 
     cur.execute("""

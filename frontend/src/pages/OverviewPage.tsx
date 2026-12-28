@@ -171,7 +171,23 @@ export function OverviewPage({ data, banking, message, positions, portfolioView,
 
       <Card title="Open Stock Positions" className="command-panel positions-panel">
         <div className="panel-count">{stockCount}</div>
-        {stockPositions.length ? <div className="position-list compact-positions">{stockPositions.slice(0, 3).map((p) => <article className="position" key={p.symbol} style={positionGlowStyle(p)}><div><h3>{p.symbol}</h3><p>Price {liveMoney(p.price)} · Qty {positionQuantity(p)}{isSmallCryptoResidual(p) ? " · Small residual holding" : ""}</p><p>Position value <b>{liveMoney(p.marketValue)}</b></p></div><div className="position-side"><b className={tone(p.pnl)}>PnL {liveMoney(p.pnl)}<br />{p.pnlPct == null ? "—" : pct(p.pnlPct)}</b></div></article>)}</div> : <div className="empty-position"><span>▣</span><b>{verifiedHoldings ? "No open stock positions" : "Waiting for verified broker holdings"}</b></div>}
+        {stockPositions.length ? <div className="position-list compact-positions">{stockPositions.map((p) => {
+          const score = p.entryScore?.portfolioScore;
+          const confidence = p.entryScore?.confidence;
+          const validScore = typeof score === "number" && Number.isFinite(score) && score >= 0 && score <= 1;
+          const validConfidence = typeof confidence === "number" && Number.isFinite(confidence) && confidence >= 0 && confidence <= 1;
+          return <article className="position" key={p.symbol} style={positionGlowStyle(p)}>
+            <div>
+              <h3>{p.symbol}</h3>
+              <p>Price {liveMoney(p.price)} · Qty {positionQuantity(p)}{isSmallCryptoResidual(p) ? " · Small residual holding" : ""}</p>
+              <p>Position value <b>{liveMoney(p.marketValue)}</b></p>
+              <p title="Original portfolio selection score at the verified bot purchase; not today's rating or a probability of profit.">Buy score <b style={{color:"#93c5fd"}}>{validScore ? score.toFixed(3) : "—"}</b></p>
+              {validScore && validConfidence && <p>Entry confidence <b>{(confidence * 100).toFixed(0)}%</b></p>}
+              {!validScore && <small className="muted">Entry score unavailable</small>}
+            </div>
+            <div className="position-side"><b className={tone(p.pnl)}>PnL {liveMoney(p.pnl)}<br />{p.pnlPct == null ? "—" : pct(p.pnlPct)}</b></div>
+          </article>;
+        })}</div> : <div className="empty-position"><span>▣</span><b>{verifiedHoldings ? "No open stock positions" : "Waiting for verified broker holdings"}</b></div>}
       </Card>
 
       <Card title="AI System Overview" className="command-panel systems-panel">

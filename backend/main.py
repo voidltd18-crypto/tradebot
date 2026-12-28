@@ -262,6 +262,10 @@ def live_dashboard_snapshot(request: Request):
     from fastapi.responses import JSONResponse
     with _legacy._STATUS_LOCK:
         snapshot = _legacy._dashboard_pool_cash_snapshot
+        score_cache = dict(_legacy._dashboard_entry_scores)
         enabled = _legacy.SMART_PORTFOLIO is not None
+    from backend.position_entry_score import with_entry_scores
+    from time import monotonic
+    snapshot = with_entry_scores(snapshot, score_cache, monotonic())
     return JSONResponse({"enabled": enabled, "snapshot": snapshot if enabled else None},
                         headers={"Cache-Control": "no-store"})
