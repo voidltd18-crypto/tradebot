@@ -239,7 +239,7 @@ def test_actual_planner_limits_one_new_buy_even_with_full_buy_legacy_flags():
 
 
 def test_live_settings_persist_and_validate_without_changing_cap(tmp_path):
-    cfg = PoolConfig(equity_cap=Decimal(".02"))
+    cfg = PoolConfig(equity_cap=Decimal(".02"), adaptive=True)
     path = tmp_path / "pool.json"
     updated = save_pool_settings(cfg, {"symbols": ["META", "AMD"], "weightPct": 1.5}, path)
     assert updated.weight_pct == Decimal("1.5") and updated.symbols == {"META", "AMD"}

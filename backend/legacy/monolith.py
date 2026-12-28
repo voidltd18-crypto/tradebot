@@ -25,6 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.config import CRYPTO_ENABLED
 from backend.read_only_broker import ReadOnlyTradingClient, StockTrialTradingClient
 from backend.stock_buy_risk import ROUND_TRIP_COST_ALLOWANCE, cap_stock_buy_notional
+from backend.v21_adaptive_allocation import VERSION as ADAPTIVE_ALLOCATION_VERSION, size_order as adaptive_size_order
 from backend.smart_portfolio import (
     POOL_SYMBOLS, load_pool_config, pool_target_notional, protected_pool_cash, verified_vault_reserve,
     verify_pool_entry_asset_and_session, read_pool_dashboard_snapshot,
@@ -2289,7 +2290,12 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
             verify_pool_entry_asset_and_session(trading_client, symbol, pool, market_admitted=True)
         else:
             verify_pool_entry_asset_and_session(trading_client, symbol, pool)
-        notional_amount = pool_target_notional(smart_portfolio_available_cash(account), notional_amount, weight_pct=pool.weight_pct)
+        if pool.adaptive:
+            sizing = adaptive_size_order(config=pool, equity=account.equity,
+                protected_cash=smart_portfolio_available_cash(account), scan=scan, requested=notional_amount)
+            notional_amount = sizing["notionalUsd"]
+        else:
+            notional_amount = pool_target_notional(smart_portfolio_available_cash(account), notional_amount, weight_pct=pool.weight_pct)
     stop_distance_pct = stock_buy_stop_distance_pct(symbol)
     notional_amount = cap_stock_buy_notional(
         requested=notional_amount,
@@ -2298,7 +2304,7 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
         buying_power=account.buying_power,
         stop_distance_pct=stop_distance_pct,
         minimum_order=MIN_ORDER_NOTIONAL,
-        **({"max_equity_fraction": pool.equity_cap} if pool is not None else {}),
+        **({"max_equity_fraction": pool.equity_cap, "configurable_equity_cap": pool.adaptive and not pool.legacy_cash_limit} if pool is not None else {}),
     )
     if isinstance(trading_client, ReadOnlyTradingClient):
         raise RuntimeError("TradeBot is read-only. Broker orders are disabled.")
@@ -2318,11 +2324,16 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
             if dynamic_entry and symbol not in v20_entry_symbols():
                 return False
             current = stock_account(trading_client)
-            requested = pool_target_notional(smart_portfolio_available_cash(current), notional_amount, weight_pct=pool.weight_pct)
+            if pool.adaptive:
+                requested = adaptive_size_order(config=pool, equity=current.equity,
+                    protected_cash=smart_portfolio_available_cash(current), scan=scan,
+                    requested=notional_amount)["notionalUsd"]
+            else:
+                requested = pool_target_notional(smart_portfolio_available_cash(current), notional_amount, weight_pct=pool.weight_pct)
             capped = cap_stock_buy_notional(requested=requested, equity=current.equity,
                 cash=current.cash, buying_power=current.buying_power,
                 stop_distance_pct=stop_distance_pct, minimum_order=MIN_ORDER_NOTIONAL,
-                max_equity_fraction=pool.equity_cap)
+                max_equity_fraction=pool.equity_cap, configurable_equity_cap=pool.adaptive and not pool.legacy_cash_limit)
             return str(current.id) == str(account.id) and capped >= notional_amount
         except Exception:
             return False
@@ -2341,9 +2352,13 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
         if symbol not in v20_entry_symbols() or globals().get("SMART_PORTFOLIO") != pool:
             raise ValueError("BUY BLOCKED | V20 admission changed before submission")
         verify_discovery_quote(checked_quote)
+    if pool is not None and globals().get("SMART_PORTFOLIO") != pool:
+        raise ValueError("BUY BLOCKED | allocation settings changed before submission")
     if not bot_enabled or emergency_stop or emergency_latched(db_connect):
         raise RuntimeError("BUY BLOCKED | trading paused or emergency stop active")
     trading_client.submit_order(order)
+    if pool is not None and pool.adaptive:
+        print(f"V21 ADAPTIVE BUY SUBMITTED | symbol={symbol} notional={notional_amount:.2f} cap_pct={float(pool.equity_cap*100):.1f} multiplier={sizing['multiplier']:.4f} broker_ack_not_fill=true", flush=True)
     if dynamic_entry:
         print(f"V20 DISCOVERY BUY SUBMITTED | symbol={symbol} notional={notional_amount:.2f} broker_ack_not_fill=true", flush=True)
     if AI_RISK_ENGINE_ENABLED and scan:
@@ -6019,7 +6034,7 @@ def build_v16_portfolio_plan(picks: List[Dict[str, Any]], manual: bool = False, 
     # V18.2.16 FIRST DIBS: MARA (or configured preferred symbol) only receives
     # priority *after* normal score qualification. If it fails any gate or the
     # portfolio minimum, it is absent from `ranked` and receives no preference.
-    preferred = _first_dibs_symbol()
+    preferred = _first_dibs_symbol() if pool is None or not pool.adaptive else None
     if preferred:
         original_rank = next((i + 1 for i, item in enumerate(ranked) if str(item.get("symbol") or "").upper() == preferred), None)
         if original_rank is not None and original_rank > 1:
@@ -6083,7 +6098,28 @@ def build_v16_portfolio_plan(picks: List[Dict[str, Any]], manual: bool = False, 
         total_strength = sum(strengths) or 1.0
         remaining = deployable
         for index, (item, strength) in enumerate(zip(actionable_ranked, strengths)):
-            if pool is not None:
+            adaptive_sizing = None
+            if pool is not None and pool.adaptive:
+                scan = item["scan"]
+                scan["adaptiveAllocationEvidence"] = {
+                    "version": ADAPTIVE_ALLOCATION_VERSION, "symbol": item["symbol"],
+                    "quoteTimestamp": scan.get("quoteTimestamp"), "rawScore": item["rawPortfolioScore"],
+                    "confidence": item["confidence"],
+                    "qualifiedCount": max(1, min(structural_slots, len(qualified_ranked), pool.stock_limit)),
+                    "equityCapPct": float(pool.equity_cap * 100),
+                    "legacyCashLimit": pool.legacy_cash_limit, "weightPct": float(pool.weight_pct),
+                }
+                try:
+                    adaptive_sizing = adaptive_size_order(config=pool, equity=account.equity,
+                        protected_cash=remaining, scan=scan)
+                    amount = adaptive_sizing["notionalUsd"]
+                except ValueError as exc:
+                    for decision in decisions:
+                        if decision.get("symbol") == item["symbol"]:
+                            decision.update(decision="QUALIFIED_WAITING", deployableNow=False,
+                                            reasonCode="ADAPTIVE_EVIDENCE_UNAVAILABLE", reason=str(exc))
+                    continue
+            elif pool is not None:
                 amount = pool_target_notional(deployable, remaining, weight_pct=pool.weight_pct)
             elif single_full_buy:
                 amount = round(max(0.0, remaining), 2)
@@ -6101,7 +6137,8 @@ def build_v16_portfolio_plan(picks: List[Dict[str, Any]], manual: bool = False, 
                     requested=amount, equity=account.equity, cash=account.cash,
                     buying_power=account.buying_power, stop_distance_pct=stop_pct,
                     minimum_order=MIN_ORDER_NOTIONAL,
-                    **({"max_equity_fraction": globals()["SMART_PORTFOLIO"].equity_cap}
+                    **({"max_equity_fraction": globals()["SMART_PORTFOLIO"].equity_cap,
+                        "configurable_equity_cap": globals()["SMART_PORTFOLIO"].adaptive and not globals()["SMART_PORTFOLIO"].legacy_cash_limit}
                        if globals().get("SMART_PORTFOLIO") is not None else {}),
                 )
             except ValueError as exc:
@@ -6130,6 +6167,7 @@ def build_v16_portfolio_plan(picks: List[Dict[str, Any]], manual: bool = False, 
                 "notionalUsd": amount,
                 "notionalGbp": round(money_gbp(amount), 2),
                 "riskMultiplier": round(float(item["riskProfile"].get("positionMultiplier") or 1.0), 3),
+                "adaptiveSizing": adaptive_sizing,
                 "reason": f"Rank #{index + 1}; score={item['portfolioScore']:.3f}; confidence={item['confidence']:.2f}; quality={item['quality']:.4f}",
                 "scan": item["scan"],
             })
@@ -6192,7 +6230,9 @@ def build_v16_portfolio_plan(picks: List[Dict[str, Any]], manual: bool = False, 
         "poolTargetWeightPct": float(pool.weight_pct) if pool is not None else None,
         "poolSymbols": sorted(pool.symbols) if pool is not None else None,
         "poolEquityCapPct": float(pool.equity_cap * 100) if pool is not None else None,
-        "allocationMethod": ("Smart Portfolio: one qualified new stock per cycle; configured fraction of protected free cash, further restricted by the approved equity cap" if pool is not None else "score-weighted; stronger qualified candidates receive more capital; cash remains only when breadth/quality is insufficient or safety caps apply"),
+        "adaptiveAllocation": bool(pool is not None and pool.adaptive),
+        "legacyCashLimit": pool.legacy_cash_limit if pool is not None else None,
+        "allocationMethod": ("Adaptive: absolute score and confidence, observed volatility/drawdown/spread, protected cash shared among qualified contenders, and the saved equity ceiling; one order per cycle" if pool is not None and pool.adaptive else "Smart Portfolio: one qualified new stock per cycle; configured fraction of protected free cash, further restricted by the approved equity cap" if pool is not None else "score-weighted; stronger qualified candidates receive more capital; cash remains only when breadth/quality is insufficient or safety caps apply"),
         "allocations": [{k: v for k, v in row.items() if k != "scan"} for row in allocations],
         "explanation": (
             f"Reviewed {len(picks)} live scanner candidate(s) using {threshold_mode.lower().replace('_', ' ')} thresholding "
@@ -6273,6 +6313,7 @@ def _cached_pool_portfolio_status(pool, payload):
         and payload.get("poolTargetWeightPct") == float(pool.weight_pct)
         and payload.get("poolSymbols") == sorted(pool.symbols)
         and payload.get("poolEquityCapPct") == float(pool.equity_cap * 100)
+        and (not pool.adaptive or (payload.get("adaptiveAllocation") is True and payload.get("legacyCashLimit") is pool.legacy_cash_limit))
         and not payload.get("manual")
         and all(portfolio_quote_is_current(row.get("quoteTimestamp")) for row in payload.get("allocations", [])))
     if not fresh_plan:
@@ -6425,6 +6466,8 @@ def money_mode_buy(scans, manual=False):
 
     if not picks:
         return "No sniper candidates ready."
+    if pool is not None and pool.adaptive and not AI_PORTFOLIO_MANAGER_ENABLED:
+        return "BUY BLOCKED | adaptive sizing requires the portfolio entry planner"
 
     bought = 0
     messages = []

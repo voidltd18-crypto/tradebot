@@ -208,8 +208,9 @@ def update_smart_portfolio_settings(request: Request, payload: dict = Body(...))
         except OSError:
             raise HTTPException(503, "Unable to persist Smart Portfolio settings") from None
         updated = _smart_portfolio_settings_payload()
-        print("SMART PORTFOLIO SETTINGS | stocks=%s weight_pct=%s" %
-              (",".join(updated["symbols"]), updated["weightPct"]), flush=True)
+        print("SMART PORTFOLIO SETTINGS | stocks=%s weight_pct=%s equity_cap_pct=%s adaptive=%s legacy_cash_limit=%s" %
+              (",".join(updated["symbols"]), updated["weightPct"], updated["equityCapPct"],
+               updated["adaptiveAllocation"], updated["legacyCashLimit"]), flush=True)
         return updated
 
 
@@ -217,6 +218,8 @@ def update_smart_portfolio_settings(request: Request, payload: dict = Body(...))
 def log_smart_portfolio_mode():
     settings = _smart_portfolio_settings_payload()
     if settings["enabled"]:
+        print("V21 ADAPTIVE ALLOCATION | enabled=%s equity_cap_pct=%s legacy_cash_limit=%s" %
+              (settings["adaptiveAllocation"], settings["equityCapPct"], settings["legacyCashLimit"]), flush=True)
         print("SMART PORTFOLIO LIVE CONFIG | stock_limit=%s weight_pct=%s equity_cap_pct=%s execution_enabled=%s" %
               (settings["stockLimit"], settings["weightPct"], settings["equityCapPct"],
                settings["executionEnabled"]), flush=True)

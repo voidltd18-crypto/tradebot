@@ -26,6 +26,8 @@ class PoolConfig:
     weight_pct: Decimal = DEFAULT_WEIGHT_PCT
     equity_cap: Decimal = Decimal("0.005")
     symbols: frozenset = POOL_SYMBOLS
+    adaptive: bool = False
+    legacy_cash_limit: bool = True
 
     def __post_init__(self):
         if type(self.stock_limit) is not int or self.stock_limit != 5:
@@ -33,8 +35,13 @@ class PoolConfig:
         weight = _number(self.weight_pct)
         if not Decimal("0.5") <= weight <= MAX_WEIGHT_PCT or weight % Decimal("0.5"):
             raise ValueError("Live allocation must be 0.5% to 100% in increments of 0.5%")
-        if self.equity_cap not in (Decimal("0.005"), Decimal("0.02")):
+        cap = _number(self.equity_cap)
+        if type(self.adaptive) is not bool or type(self.legacy_cash_limit) is not bool:
+            raise ValueError("Invalid adaptive allocation settings")
+        from backend.stock_buy_risk import valid_equity_fraction
+        if not valid_equity_fraction(cap, configurable=self.adaptive and not self.legacy_cash_limit):
             raise ValueError("Unapproved Smart Portfolio equity cap")
+        object.__setattr__(self, "equity_cap", cap)
         if not isinstance(self.symbols, frozenset) or not self.symbols <= POOL_SYMBOLS:
             raise ValueError("Unapproved Smart Portfolio symbols")
         object.__setattr__(self, "weight_pct", weight)
@@ -43,7 +50,9 @@ class PoolConfig:
         return {"enabled": True, "stockLimit": self.stock_limit,
                 "weightPct": float(self.weight_pct), "maxWeightPct": float(MAX_WEIGHT_PCT),
                 "equityCapPct": float(self.equity_cap * 100),
-                "symbols": sorted(self.symbols), "profitTargetPct": 2}
+                "symbols": sorted(self.symbols), "profitTargetPct": 2,
+                "adaptiveAllocation": self.adaptive, "legacyCashLimit": self.legacy_cash_limit,
+                "maxEquityCapPct": 100 if self.adaptive else float(self.equity_cap * 100)}
 
 
 def load_pool_config(environ=None):
@@ -52,7 +61,8 @@ def load_pool_config(environ=None):
         return None
     # A malformed opt-in configuration must never start an unconstrained pool.
     config = PoolConfig(int(env.get("TRADEBOT_SMART_PORTFOLIO_STOCK_LIMIT", "5")),
-                        equity_cap=Decimal(env.get("TRADEBOT_SMART_PORTFOLIO_EQUITY_CAP", "0.005")))
+                        equity_cap=Decimal(env.get("TRADEBOT_SMART_PORTFOLIO_EQUITY_CAP", "0.005")),
+                        adaptive=True)
     if environ is not None and "TRADEBOT_SMART_PORTFOLIO_SETTINGS_FILE" not in env:
         return config
     path = pool_settings_path(env)
@@ -83,7 +93,13 @@ def config_from_settings(config, payload):
     symbols = payload["symbols"]
     if any(not isinstance(symbol, str) or symbol not in POOL_SYMBOLS for symbol in symbols):
         raise ValueError("Only approved Smart Portfolio symbols may be selected")
-    return replace(config, weight_pct=_number(payload.get("weightPct")), symbols=frozenset(symbols))
+    updated = replace(config, weight_pct=_number(payload.get("weightPct")), symbols=frozenset(symbols))
+    if "equityCapPct" in payload:
+        if not config.adaptive:
+            raise ValueError("Adaptive allocation is not enabled")
+        pct = _number(payload["equityCapPct"])
+        updated = replace(updated, equity_cap=pct / 100, legacy_cash_limit=False)
+    return updated
 
 
 def save_pool_settings(config, payload, path=None):
@@ -93,7 +109,11 @@ def save_pool_settings(config, payload, path=None):
     from tempfile import NamedTemporaryFile
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
         temporary = handle.name
-        json.dump({"version": 1, "weightPct": float(updated.weight_pct), "symbols": sorted(updated.symbols)}, handle)
+        saved = {"version": 2 if not updated.legacy_cash_limit else 1,
+                 "weightPct": float(updated.weight_pct), "symbols": sorted(updated.symbols)}
+        if not updated.legacy_cash_limit:
+            saved["equityCapPct"] = float(updated.equity_cap * 100)
+        json.dump(saved, handle)
         handle.flush()
         os.fsync(handle.fileno())
     try:

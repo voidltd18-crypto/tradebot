@@ -11,6 +11,7 @@ export function SmartPortfolioPanel({ data, plan, connected, authToken }: {
   data: AnyObj; plan: AnyObj; connected: boolean; authToken: string;
 }) {
   const [weight, setWeight] = useState(2);
+  const [equityCap, setEquityCap] = useState(0.5);
   const [selected, setSelected] = useState<string[]>([...POOL_STOCKS]);
   const [settings, setSettings] = useState<AnyObj>({});
   const [saving, setSaving] = useState(false);
@@ -20,6 +21,7 @@ export function SmartPortfolioPanel({ data, plan, connected, authToken }: {
     setSettings(json);
     if (json.enabled === true) {
       setWeight(Number(json.weightPct));
+      setEquityCap(Number(json.equityCapPct));
       setSelected(Array.isArray(json.symbols) ? json.symbols : []);
     }
   };
@@ -37,27 +39,77 @@ export function SmartPortfolioPanel({ data, plan, connected, authToken }: {
   }, [authToken]);
   useEffect(() => { load(); }, [load]);
   const enabled = settings.enabled === true;
+  const adaptive = enabled && settings.adaptiveAllocation === true;
   const sliderMax = enabled ? Math.min(POOL_MAX_WEIGHT_PCT, Number(settings.maxWeightPct) || 2) : POOL_MAX_WEIGHT_PCT;
   const currentSymbols = Array.isArray(settings.symbols) ? settings.symbols : [];
-  const dirty = enabled && (weight !== Number(settings.weightPct)
+  const dirty = enabled && ((adaptive && (equityCap !== Number(settings.equityCapPct) || settings.legacyCashLimit === true)) || weight !== Number(settings.weightPct)
     || selected.length !== currentSymbols.length || selected.some(s => !currentSymbols.includes(s)));
   const save = async () => {
     if (!enabled || !dirty || saving) return;
-    if (!window.confirm(`Apply a ${weight}% free-cash target per new stock to real-money TradeBot execution? Actual orders remain within the ${settings.equityCapPct}% equity ceiling. Existing positions will not be rebalanced; this applies to future eligible orders only.`)) return;
+    const confirmation = adaptive
+      ? `Set the maximum exposure per new real-money stock to ${equityCap}% of total account equity, including estimated costs? TradeBot will calculate smaller amounts automatically using qualified scanner evidence and protected cash. This replaces the old fixed cash target. Existing holdings will not be rebalanced. A profit-only exit does not limit downside.`
+      : `Apply a ${weight}% free-cash target per new stock to real-money TradeBot execution? Actual orders remain within the ${settings.equityCapPct}% equity ceiling. Existing positions will not be rebalanced; this applies to future eligible orders only.`;
+    if (!window.confirm(confirmation)) return;
     setSaving(true); setMessage(""); setError("");
     try {
       const res = await fetch(`${API_URL}/v19/smart-portfolio/settings`, {
         method: "POST", headers: { "Content-Type": "application/json", "X-Auth-Token": authToken, "x-api-key": authToken },
-        body: JSON.stringify({ weightPct: weight, symbols: selected }),
+        body: JSON.stringify({ weightPct: weight, symbols: selected, ...(adaptive ? { equityCapPct: equityCap } : {}) }),
       });
       const json = await readJson(res);
       if (!res.ok) throw new Error(json?.detail || "Could not save live settings");
-      sync(json); setMessage("Saved. Future qualifying orders use this target subject to the equity ceiling and other live safeguards.");
+      sync(json); setMessage("Saved. Future qualifying orders use the updated allocation ceiling and live safeguards.");
     } catch (e: any) { setError(e?.message || "Save failed"); }
     finally { setSaving(false); }
   };
   const preview = smartPortfolioPreview({ data, plan, connected, weight, selected });
   const money = (n: number | null) => n === null ? "—" : preview.rate === null ? usd(n) : gbp(n * preview.rate);
+  if (adaptive) {
+    const now = Date.now();
+    const fresh = (ts: any) => typeof ts === "string" && now - Date.parse(ts) >= 0 && now - Date.parse(ts) <= 120000;
+    const verifiedPlan = preview.verified && plan.manual !== true && plan.adaptiveAllocation === true
+      && plan.poolEquityCapPct === settings.equityCapPct && plan.legacyCashLimit === settings.legacyCashLimit
+      && fresh(plan.createdAt) && plan.status === "READY" && preview.availableSlots !== null
+      && preview.availableSlots > 0 && data.market?.isOpen === true;
+    const allocations = verifiedPlan && Array.isArray(plan.allocations)
+      ? plan.allocations.filter((row: AnyObj) => fresh(row.quoteTimestamp) && row.adaptiveSizing && Number.isFinite(row.notionalUsd) && row.notionalUsd > 0) : [];
+    return <Card title="Smart Portfolio — Automatic Allocation" wide>
+      <p className="notice">{settings.executionEnabled ? "Live automatic stock selection and sizing" : "Execution paused or unavailable"}</p>
+      <div className="summary">
+        <div><span>Saved maximum per new stock</span><b>{settings.equityCapPct}% of equity</b></div>
+        <div><span>Protected-vault-excluded cash</span><b>{money(preview.availableUsd)}</b></div>
+        <div><span>Stock positions / maximum</span><b>{preview.verified ? preview.existingStockCount : "—"} / 5</b></div>
+        <div><span>Available new stock slots</span><b>{preview.availableSlots ?? "—"}</b></div>
+      </div>
+      <label style={{ display: "block", margin: "16px 0" }}>
+        Maximum allocation for a new stock: <b>{equityCap}% of account equity</b>
+        <input type="range" min={0.5} max={Number(settings.maxEquityCapPct) || 100} step={0.5}
+          value={equityCap} disabled={saving} onChange={e => setEquityCap(Number(e.target.value))}
+          style={{ display: "block", width: "100%" }} />
+      </label>
+      <p className="muted">Set once. TradeBot calculates actual allocations using absolute opportunity strength, confidence, observed volatility, drawdown, spread and available cash. It may buy less or nothing. Existing positions are not adjusted.</p>
+      {settings.legacyCashLimit === true && <p className="notice">Your existing {settings.weightPct}% free-cash limit is also enforced until you explicitly apply a maximum above. Applying any maximum replaces that old cash limit.</p>}
+      <div className="actions">
+        <button disabled={!dirty || saving} onClick={save}>{saving ? "Saving..." : dirty ? "Apply maximum to live trading" : "Maximum saved"}</button>
+        <button className="ghost" disabled={saving} onClick={load}>Refresh live settings</button>
+      </div>
+      {message && <p className="notice gain">{message}</p>}
+      {error && <p className="notice loss">{error}</p>}
+      {!preview.verified && <p className="notice loss">{preview.cashReason}. No funded estimate shown.</p>}
+      <h3>Current qualified allocation</h3>
+      {allocations.length ? <div className="table-wrap"><table>
+        <thead><tr><th>Stock</th><th>Planned buy</th><th>Strength</th><th>Risk adjustment</th><th>Volatility</th><th>Drawdown</th></tr></thead>
+        <tbody>{allocations.map((row: AnyObj) => <tr key={row.symbol}>
+          <td><b>{row.symbol}</b></td><td>{money(row.notionalUsd)}</td>
+          <td>{(100 * row.adaptiveSizing.strength).toFixed(1)}%</td>
+          <td>{(100 * row.adaptiveSizing.riskFactor).toFixed(1)}%</td>
+          <td>{row.adaptiveSizing.observedVolatilityPct.toFixed(3)}%</td>
+          <td>{row.adaptiveSizing.observedDrawdownPct.toFixed(2)}%</td>
+        </tr>)}</tbody>
+      </table></div> : <p className="muted">No current verified allocation. TradeBot can retain cash when opportunities or capacity are unavailable.</p>}
+      <p className="muted">One new order per cycle, up to five stocks including manual holdings. A plan is not a broker fill. Profit-only exits target {settings.profitTargetPct}% after estimated costs and can leave losing positions open.</p>
+    </Card>;
+  }
   const cash = preview.availableUsd ?? 0;
   let angle = 0;
   const slices = preview.rows.filter(row => row.targetUsd > 0).map(row => {

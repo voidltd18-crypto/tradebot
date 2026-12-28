@@ -56,7 +56,7 @@ class FakeBroker:
 
 def make_scope(broker):
     account=NS(id='fake',equity=750,cash=750,buying_power=750)
-    pool=NS(symbols=CORE,weight_pct=Decimal('10.5'),equity_cap=Decimal('.005'))
+    pool=NS(symbols=CORE,weight_pct=Decimal('10.5'),equity_cap=Decimal('.005'),adaptive=False,legacy_cash_limit=True)
     def reserve(db,br,sym,amount,account_id,*,check_capacity,allow_verified_holdings):
         if not check_capacity(): raise ValueError('no verified capacity')
         assert allow_verified_holdings
