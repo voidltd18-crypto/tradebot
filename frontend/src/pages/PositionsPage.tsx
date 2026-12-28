@@ -4,12 +4,16 @@ import { TradeReplayModal, type ReplayTarget } from "../components/TradeReplayMo
 import { gbp, pct, tone, usd, positionQuantity, isSmallCryptoResidual } from "../lib/format";
 import type { AnyObj, PositionStyleFn } from "../lib/types";
 
-export function PositionsPage({ positions, rate, positionGlowStyle, authToken }: { positions: AnyObj[]; rate: number; positionGlowStyle: PositionStyleFn; authToken: string }) {
+export function PositionsPage({ positions, portfolioView, rate, positionGlowStyle, authToken }: { positions: AnyObj[]; portfolioView?: AnyObj; rate: number; positionGlowStyle: PositionStyleFn; authToken: string }) {
   const [replay, setReplay] = useState<ReplayTarget | null>(null);
+  const verifiedHoldings = !portfolioView?.active || portfolioView.positionsVerified;
+  const showUsd = (value: any) => value == null || !Number.isFinite(Number(value)) ? "—" : usd(value);
+  const liveMoney = (value: any) => value == null || !Number.isFinite(Number(value)) ? "—" :
+    portfolioView?.active && portfolioView.rate == null ? usd(value) : gbp(Number(value) * rate);
   const cryptoPositions = positions.filter(position => position.assetClass === "crypto");
   const otherPositions = positions.filter(position => position.assetClass !== "crypto");
   return <>
-    <Card title="Open Positions — Best to Worst"><p className="muted">Your live holdings, sorted by performance. Price movement is recorded automatically for Trade Replay.</p><div className="position-list">{otherPositions.map((position) => <article className="position" key={position.symbol} style={positionGlowStyle(position)}><div><h3>{position.symbol}</h3><p>Qty {positionQuantity(position)} · Entry {usd(position.entry)} · Price {usd(position.price)}{isSmallCryptoResidual(position) ? " · Small residual holding (still at Alpaca)" : ""}</p><p>Value <b>{gbp(position.marketValueGbp ?? Number(position.marketValue || 0) * rate)}</b> / {usd(position.marketValue)}</p></div><div className="position-side"><b className={tone(position.pnl)}>PnL {gbp(position.pnlGbp ?? Number(position.pnl || 0) * rate)} / {usd(position.pnl)} / {pct(position.pnlPct)}</b><span>{position.sellPreview?.policy === "PROFIT_ONLY"
+    <Card title="Open Positions — Best to Worst"><p className="muted">Your live holdings, sorted by performance. Price movement is recorded automatically for Trade Replay.</p><div className="position-list">{otherPositions.map((position) => <article className="position" key={position.symbol} style={positionGlowStyle(position)}><div><h3>{position.symbol}</h3><p>Qty {positionQuantity(position)} · Entry {showUsd(position.entry)} · Price {showUsd(position.price)}{isSmallCryptoResidual(position) ? " · Small residual holding (still at Alpaca)" : ""}</p><p>Value <b>{liveMoney(position.marketValue)}</b> / {showUsd(position.marketValue)}</p></div><div className="position-side"><b className={tone(position.pnl)}>PnL {liveMoney(position.pnl)} / {showUsd(position.pnl)} / {position.pnlPct == null ? "—" : pct(position.pnlPct)}</b><span>{position.liveBrokerSnapshot ? "Live broker holding · exit diagnostics update separately" : position.sellPreview?.policy === "PROFIT_ONLY"
   ? (position.sellPreview.profitTargetPrice != null ? `Profit target ${usd(position.sellPreview.profitTargetPrice)}` : "Profit target unavailable")
   : position.runnerGraceActive
   ? `Runner grace ${Number(position.runnerGraceCheck || 1)}/${Number(position.runnerGraceRequired || 2)} · floor ${usd(position.trailFloor)}`
@@ -26,13 +30,13 @@ export function PositionsPage({ positions, rate, positionGlowStyle, authToken }:
           <p>Estimated P&L after {position.sellPreview.costAllowancePct}% assumed costs · {gbp(Number(position.sellPreview.estimatedNetPnl) * rate)}</p>
         )}
       </div>}
-      <div className="position-actions"><button onClick={() => setReplay({ mode: "live", symbol: String(position.symbol) })}>View Chart</button></div></div></article>)}{!otherPositions.length && <p className="muted">No open positions.</p>}</div></Card>
+      <div className="position-actions"><button onClick={() => setReplay({ mode: "live", symbol: String(position.symbol) })}>View Chart</button></div></div></article>)}{!otherPositions.length && <p className="muted">{verifiedHoldings ? "No open stock positions." : "Broker holdings temporarily unverified — waiting for refresh."}</p>}</div></Card>
     {cryptoPositions.length > 0 && <Card title="Crypto Holdings">
       <p className="muted">Read-only Alpaca holdings.</p>
       <div className="position-list">{cryptoPositions.map(position => (
         <article className="position" key={position.symbol} style={positionGlowStyle(position)}>
           <div><h3>{position.symbol}</h3><p>Qty {positionQuantity(position)}</p></div>
-          <b>{gbp(position.marketValueGbp ?? Number(position.marketValue || 0) * rate)}</b>
+          <b>{liveMoney(position.marketValue)}</b>
         </article>
       ))}</div>
     </Card>}

@@ -239,18 +239,63 @@ def verify_pool_entry_asset_and_session(broker, symbol, config, *, market_admitt
         raise ValueError("BUY BLOCKED | broker regular market session closed")
 
 
-def read_pool_dashboard_snapshot(broker, config, minimum_order, available_cash, fx_rate):
-    """Read-only dashboard snapshot independent of the scanner and order path."""
+def _optional_financial(value, *, positive=False, nonnegative=False):
+    """Nullable presentation field: never substitute zero for missing broker data."""
+    try:
+        n = Decimal(str(value))
+        if not n.is_finite() or (positive and n <= 0) or (nonnegative and n < 0):
+            return None
+        return float(n)
+    except (InvalidOperation, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _dashboard_position_detail(position, symbol, kind, qty):
+    entry = _optional_financial(getattr(position, "avg_entry_price", None), positive=True)
+    mark = _optional_financial(getattr(position, "current_price", None), positive=True)
+    value = _optional_financial(getattr(position, "market_value", None), nonnegative=True)
+    pnl = _optional_financial(getattr(position, "unrealized_pl", None))
+    pnl_fraction = _optional_financial(getattr(position, "unrealized_plpc", None))
+    if mark is None and value is not None:
+        mark = value / float(qty)
+    if value is None and mark is not None:
+        value = mark * float(qty)
+    if pnl is None and entry is not None and value is not None:
+        pnl = value - entry * float(qty)
+    pct = pnl_fraction * 100 if pnl_fraction is not None else (
+        pnl / (entry * float(qty)) * 100 if pnl is not None and entry is not None else None)
+    return {"symbol": symbol, "assetClass": kind, "qty": float(qty), "entry": entry,
+            "price": mark, "marketValue": value, "pnl": pnl, "pnlPct": pct,
+            "liveBrokerSnapshot": True}
+
+
+def read_pool_dashboard_snapshot(broker, config, minimum_order, available_cash, fx_rate, *, cash_details=None):
+    """Independent, read-only broker account/positions snapshot for the dashboard.
+
+    Start timestamp reflects the oldest read. No per-symbol quote requests,
+    ownership queries, research calculations or trading state mutations.
+    """
     timestamp = datetime.now(timezone.utc).isoformat()
     def unavailable(reason):
         return {"ok": False, "checkedAt": timestamp, "reason": reason}
     try:
         account = stock_account(broker)
+        equity, raw_cash, buying_power = (_number(v) for v in (account.equity, account.cash, account.buying_power))
     except Exception:
         return unavailable("Broker account unavailable")
     try:
-        cash = _number(available_cash(account))
-        ceiling = min(_number(account.cash), _number(account.buying_power), _number(account.equity))
+        rate = _number(fx_rate())
+        rate = float(rate) if rate > 0 else None
+    except Exception:
+        rate = None
+    try:
+        reserve = buffer = None
+        if cash_details is None:
+            cash = _number(available_cash(account))
+        else:
+            details = cash_details(account, rate)
+            cash, reserve, buffer = (_number(details[k]) for k in ("available", "reserve", "buffer"))
+        ceiling = min(raw_cash, buying_power, equity)
         if cash > ceiling:
             raise ValueError("Protected cash above account ceiling")
         minimum = _number(minimum_order)
@@ -262,8 +307,8 @@ def read_pool_dashboard_snapshot(broker, config, minimum_order, available_cash, 
     try:
         raw_positions = broker.get_all_positions()
         if not isinstance(raw_positions, list):
-            raise ValueError("Invalid broker positions")
-        seen, positions = set(), []
+            raise ValueError("Invalid broker position response")
+        seen, positions, position_details = set(), [], []
         for position in raw_positions:
             symbol = position.symbol
             kind = getattr(position.asset_class, "value", position.asset_class)
@@ -273,18 +318,21 @@ def read_pool_dashboard_snapshot(broker, config, minimum_order, available_cash, 
             seen.add(symbol)
             if qty > 0:
                 positions.append({"symbol": symbol, "assetClass": kind})
+                position_details.append(_dashboard_position_detail(position, symbol, kind, qty))
         stock_count = sum(p["assetClass"] == "us_equity" for p in positions)
     except Exception:
         return unavailable("Broker stock positions could not be verified")
     try:
-        rate = _number(fx_rate())
-        rate = float(rate) if rate > 0 else None
-    except Exception:
-        rate = None
-    try:
         slots = min(max(0, config.stock_limit - stock_count), int(cash // minimum)) if verify_entry_slot(broker) else 0
     except Exception:
-        slots = None  # Cash can still be displayed; no verified live slot count.
-    return {"ok": True, "checkedAt": timestamp, "availableUsd": float(cash), "usdToGbp": rate,
-            "positions": positions, "openStockPositions": stock_count,
+        slots = None
+    last_equity = _optional_financial(getattr(account, "last_equity", None), nonnegative=True)
+    account_payload = {"equity": float(equity), "cash": float(raw_cash), "buyingPower": float(buying_power),
+                       "pnlDay": float(equity) - last_equity if last_equity is not None else None}
+    return {"ok": True, "checkedAt": timestamp, "completedAt": datetime.now(timezone.utc).isoformat(),
+            "availableUsd": float(cash), "usdToGbp": rate, "account": account_payload,
+            "vaultReserveUsd": float(reserve) if reserve is not None else None,
+            "cashBufferUsd": float(buffer) if buffer is not None else None,
+            "tradingCapitalUsd": float(max(Decimal(0), equity - reserve)) if reserve is not None else None,
+            "positions": positions, "positionDetails": position_details, "openStockPositions": stock_count,
             "stockLimit": config.stock_limit, "availableSlots": slots}

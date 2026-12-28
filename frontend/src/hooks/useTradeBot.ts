@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { API_URL, readJson } from "../lib/api";
 import { clamp } from "../lib/format";
+import { livePortfolioView } from "../lib/livePortfolio.mjs";
 import type { AnyObj, BuySizeMode, Currency, Tab } from "../lib/types";
 
 export function useTradeBot(activeTab: Tab = "overview") {
   const [data, setData] = useState<AnyObj>({});
+  const [snapshotClock, setSnapshotClock] = useState(Date.now);
+  const [fastSnapshot, setFastSnapshot] = useState<AnyObj | null | undefined>(undefined);
   const [reports, setReports] = useState<AnyObj>({});
   const [reportsLoading, setReportsLoading] = useState(false);
   const [reportsError, setReportsError] = useState("");
@@ -41,13 +44,20 @@ export function useTradeBot(activeTab: Tab = "overview") {
   const POLL_MS = 3000;
   const BANKING_REFRESH_MS = 15000;
   const lastBankingFetchAt = useRef(0);
+  const bankingInFlight = useRef(false);
+  const bankingSeq = useRef(0);
   const REPORTS_REFRESH_MS = 15000;
   const token = authToken;
   const secureHeaders = token ? { "X-Auth-Token": token, "x-api-key": token } : {};
-  const rate = Number(data?.fx?.usdToGbp || 0.7403);
+  const portfolioView = useMemo(() => livePortfolioView(
+    fastSnapshot === undefined ? data : {...data, smartPortfolioCashSnapshot:fastSnapshot},
+    snapshotClock, fastSnapshot !== undefined || status === "Connected"
+  ), [data, fastSnapshot, snapshotClock, status]);
+  const rate = portfolioView.rate ?? Number(data?.fx?.usdToGbp || 0.7403);
 
   const scans = Array.isArray(data?.scans) ? data.scans : [];
-  const positions = useMemo(() => [...(Array.isArray(data?.positions) ? data.positions : [])].sort((a: AnyObj, b: AnyObj) => Number(b?.pnlPct || 0) - Number(a?.pnlPct || 0)), [data?.positions]);
+  const positionRows = portfolioView.active ? portfolioView.positions : data?.positions;
+  const positions = useMemo(() => [...(Array.isArray(positionRows) ? positionRows : [])].sort((a: AnyObj, b: AnyObj) => Number(b?.pnlPct || 0) - Number(a?.pnlPct || 0)), [positionRows]);
   const trades = Array.isArray(data?.trades) ? data.trades : [];
   const logs = Array.isArray(data?.logs) ? data.logs : [];
   const closedTrades = Array.isArray(reports?.closedTrades) ? reports.closedTrades : [];
@@ -124,7 +134,7 @@ export function useTradeBot(activeTab: Tab = "overview") {
   const fetchData = useCallback(async (force = false) => {
     if (!authToken) return;
     const now = Date.now();
-    if (!force && (fetchInFlight.current || now - lastFetchAt.current < POLL_MS)) return;
+    if (fetchInFlight.current || (!force && now - lastFetchAt.current < POLL_MS)) return;
 
     fetchInFlight.current = true;
     lastFetchAt.current = now;
@@ -134,39 +144,29 @@ export function useTradeBot(activeTab: Tab = "overview") {
     // V18.2.8: hydrate independently. Previously Promise.allSettled meant a fast
     // /banking-status response was held hostage by a slow /status request for up
     // to 30 seconds. Each panel now paints as soon as its own endpoint returns.
-    const shouldRefreshBanking = force || now - lastBankingFetchAt.current >= BANKING_REFRESH_MS;
-    if (shouldRefreshBanking) lastBankingFetchAt.current = now;
-    const bankingPromise = (shouldRefreshBanking ? fetchJsonWithTimeout("/banking-status", 10000) : Promise.resolve(null))
-      .then((value) => {
-        if (!value || seq !== fetchSeq.current || value?.ok === false) return;
-        setBanking(value || {});
-        liveConnected = true;
-        setStatus("Connected");
-
-        // Give the header a useful equity value immediately while the richer
-        // status snapshot is still arriving. /status will replace this with the
-        // authoritative live account/positions payload a moment later.
-        const eq = Number(value?.accountEquity || 0);
-        if (eq > 0) {
-          setData((previous) => ({
-            ...previous,
-            account: {
-              ...(previous?.account || {}),
-              equity: previous?.account?.equity || eq,
-              equityGbp: previous?.account?.equityGbp || eq * Number(previous?.fx?.usdToGbp || 0.7403),
-            },
-            banking: { ...(previous?.banking || {}), ...(value || {}) },
-          }));
-        }
-      })
-      .catch((error: any) => {
-        if (error?.name !== "AbortError") console.error("Banking status load failed", error);
-      });
+    const shouldRefreshBanking = !bankingInFlight.current && (force || now - lastBankingFetchAt.current >= BANKING_REFRESH_MS);
+    if (shouldRefreshBanking) {
+      lastBankingFetchAt.current = now;
+      bankingInFlight.current = true;
+      const bankSeq = ++bankingSeq.current;
+      // Banking is slower and must never hold up the next /status poll or
+      // overwrite the independent broker portfolio projection.
+      void fetchJsonWithTimeout("/banking-status", 10000)
+        .then((value) => {
+          if (!value || bankSeq !== bankingSeq.current || value?.ok === false) return;
+          setBanking(value || {});
+        })
+        .catch((error: any) => {
+          if (error?.name !== "AbortError") console.error("Banking status load failed", error);
+        })
+        .finally(() => { if (bankSeq === bankingSeq.current) bankingInFlight.current = false; });
+    }
 
     const statusPromise = fetchJsonWithTimeout("/status", 12000)
       .then((value) => {
         if (seq !== fetchSeq.current) return;
         if (value && Object.keys(value).length > 0) {
+          setSnapshotClock(Date.now());
           setData((previous) => ({ ...previous, ...value }));
           const mode = value?.positionSettings?.buySizeMode;
           if (mode) setBuySizeMode(mode === "partial" ? "partial" : "full");
@@ -179,7 +179,7 @@ export function useTradeBot(activeTab: Tab = "overview") {
       });
 
     try {
-      await Promise.allSettled([bankingPromise, statusPromise]);
+      await statusPromise;
       if (seq !== fetchSeq.current) return;
       if (!liveConnected) setStatus("Connection failed");
     } finally {
@@ -192,8 +192,37 @@ export function useTradeBot(activeTab: Tab = "overview") {
     if (!authToken) return;
     fetchData(true);
     const timer = window.setInterval(() => fetchData(false), POLL_MS);
-    return () => window.clearInterval(timer);
+    const clock = window.setInterval(() => setSnapshotClock(Date.now()), 5000);
+    return () => { window.clearInterval(timer); window.clearInterval(clock); };
   }, [authToken, fetchData]);
+
+  // Separate fast account polling: no research/status build can hold up the
+  // balance and positions cards. A lost connection expires the last snapshot.
+  useEffect(() => {
+    if (!authToken) return;
+    let cancelled = false;
+    let inFlight = false;
+    const poll = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      try {
+        const response = await fetchJsonWithTimeout("/v21/dashboard-snapshot", 5000);
+        if (!cancelled && response?.enabled === true) {
+          setSnapshotClock(Date.now());
+          setFastSnapshot(response.snapshot ?? null);
+        }
+      } catch {
+        // Existing /status cash-only snapshot is used during rolling deploy.
+        // Once the fast route is available, retain its last timestamp until
+        // the view expires it; never replace it with slower legacy balances.
+      } finally { inFlight = false; }
+    };
+    void poll();
+    const timer = window.setInterval(poll, POLL_MS);
+    const onVisible = () => { if (document.visibilityState === "visible") void poll(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { cancelled = true; window.clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
+  }, [authToken, fetchJsonWithTimeout]);
 
   // The independent, cache-only radar never delays trading/portfolio polling.
   useEffect(() => {
@@ -256,7 +285,7 @@ export function useTradeBot(activeTab: Tab = "overview") {
 
   function secureLogout() {
     localStorage.removeItem("tradebot_auth_token"); localStorage.removeItem("dashboard_api_key");
-    fetchSeq.current += 1; fetchInFlight.current = false; reportsInFlight.current = false; setAuthToken(""); setData({}); setReports({}); setReportsLoading(false); setReportsError(""); setReportsUpdatedAt(""); setBanking({}); setStatus("Logged out"); setMessage("Logged out.");
+    fetchSeq.current += 1; bankingSeq.current += 1; bankingInFlight.current = false; fetchInFlight.current = false; reportsInFlight.current = false; setAuthToken(""); setFastSnapshot(undefined); setData({}); setReports({}); setReportsLoading(false); setReportsError(""); setReportsUpdatedAt(""); setBanking({}); setStatus("Logged out"); setMessage("Logged out.");
   }
 
   async function action(endpoint: string) {
@@ -299,5 +328,5 @@ export function useTradeBot(activeTab: Tab = "overview") {
   async function setManualBaseline() { const gbpValue = Number(manualBaselineInput); if (!(gbpValue > 0)) return setMessage("Enter a valid GBP baseline."); setBaselineSaving(true); try { await postSetting("/set-baseline", { baseline: rate > 0 ? gbpValue / rate : gbpValue }, "Baseline saved."); } catch (e: any) { setMessage(e.message); } finally { setBaselineSaving(false); } }
   async function runBacktestReplay() { const capGbp = Number(replayCapInput || tradingCapInput); if (!(capGbp > 0)) return setMessage("Enter a valid replay cap."); setReplayLoading(true); try { const result = await postSetting("/backtest-replay", { capGbp }, "Replay complete."); setReplayResult(result); } catch (e: any) { setMessage(e.message); } finally { setReplayLoading(false); } }
 
-  return { data, reports, reportsLoading, reportsError, reportsUpdatedAt, loadReports, banking, status, message, authToken, secureUsername, securePassword, authError, setSecureUsername, setSecurePassword, secureLogin, secureLogout, rate, positions, trades, logs, closedTrades, dynamicScanner, dynamicRows, strategySettings, positionSettings, bestCandidate, aiConfidence, marketLabel, marketRegime, riskLabel, currentAction, botHealth, aiReasons, fetchData, action, chartCurrency, setChartCurrency, stockQuery, setStockQuery, stockResults, setStockResults, stockSearchLoading, searchStocks, tradingCapInput, setTradingCapInput, tradingCapSaving, saveTradingCap, manualBaselineInput, setManualBaselineInput, baselineSaving, setManualBaseline, strategyStrictness, setStrategyStrictness, strategySaving, saveStrategy, maxPositionsInput, setMaxPositionsInput, positionsSaving, saveMaxPositions, buySizeMode, saveBuySizeMode, replayCapInput, setReplayCapInput, replayLoading, replayResult, runBacktestReplay };
+  return { data, portfolioView, reports, reportsLoading, reportsError, reportsUpdatedAt, loadReports, banking, status, message, authToken, secureUsername, securePassword, authError, setSecureUsername, setSecurePassword, secureLogin, secureLogout, rate, positions, trades, logs, closedTrades, dynamicScanner, dynamicRows, strategySettings, positionSettings, bestCandidate, aiConfidence, marketLabel, marketRegime, riskLabel, currentAction, botHealth, aiReasons, fetchData, action, chartCurrency, setChartCurrency, stockQuery, setStockQuery, stockResults, setStockResults, stockSearchLoading, searchStocks, tradingCapInput, setTradingCapInput, tradingCapSaving, saveTradingCap, manualBaselineInput, setManualBaselineInput, baselineSaving, setManualBaseline, strategyStrictness, setStrategyStrictness, strategySaving, saveStrategy, maxPositionsInput, setMaxPositionsInput, positionsSaving, saveMaxPositions, buySizeMode, saveBuySizeMode, replayCapInput, setReplayCapInput, replayLoading, replayResult, runBacktestReplay };
 }

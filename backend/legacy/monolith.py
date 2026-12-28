@@ -1300,28 +1300,50 @@ def refresh_dashboard_market_clock():
         time.sleep(10)
 
 
+def _dashboard_pool_cash_details(account, usd_to_gbp):
+    # Exactly the same read-only protected-cash calculation as live order sizing,
+    # but retain the reserve and safety buffer for accurate dashboard labels.
+    reserve = verified_vault_reserve(profit_vault_file_path(), usd_to_gbp)
+    buffer = max(CASH_BUFFER, FULL_BUY_CASH_BUFFER)
+    return {"available": protected_pool_cash(account, reserve, buffer),
+            "reserve": reserve, "buffer": buffer}
+
+
 def refresh_dashboard_pool_cash():
-    """Keep the dashboard cash view current even if a market scan takes minutes."""
+    """Refresh cash and holdings independently of all slow research/status work."""
     global _dashboard_pool_cash_snapshot
     last_state = None
+    last_log = 0.0
     while True:
         pool = globals().get("SMART_PORTFOLIO")
+        delay = 15
         if pool is not None:
+            started = time.monotonic()
             try:
                 snapshot = read_pool_dashboard_snapshot(
                     trading_client, pool, MIN_ORDER_NOTIONAL,
                     smart_portfolio_available_cash, get_usd_to_gbp_rate,
+                    cash_details=_dashboard_pool_cash_details,
                 )
             except Exception:
                 snapshot = {"ok": False, "reason": "Portfolio cash refresh unavailable",
                             "checkedAt": datetime.now(UTC).isoformat()}
+            elapsed = time.monotonic() - started
             with _STATUS_LOCK:
                 _dashboard_pool_cash_snapshot = snapshot
             state = "ready" if snapshot.get("ok") else snapshot.get("reason", "unavailable")
-            if state != last_state:
-                print(f"SMART PORTFOLIO CASH SNAPSHOT | {state}", flush=True)
-                last_state = state
-        time.sleep(30)
+            if state != last_state or time.monotonic() - last_log >= 60:
+                if snapshot.get("ok"):
+                    print("V21.2 BROKER DASHBOARD SNAPSHOT | seconds=%.1f equity_usd=%.2f broker_cash_usd=%.2f available_usd=%.2f stocks=%s limit=%s" %
+                          (elapsed, snapshot["account"]["equity"], snapshot["account"]["cash"],
+                           snapshot["availableUsd"], snapshot["openStockPositions"], snapshot["stockLimit"]), flush=True)
+                else:
+                    print(f"SMART PORTFOLIO CASH SNAPSHOT | {state}", flush=True)
+                last_log = time.monotonic()
+            last_state = state
+            if not snapshot.get("ok"):
+                delay = 30  # Back off on broker/FX failures, never retry in a tight loop.
+        time.sleep(delay)
 
 
 def get_quote(symbol: str, *, require_fresh: bool = False):
@@ -11082,7 +11104,13 @@ def get_status():
         if _dashboard_market_snapshot is not None:
             payload["market"] = _dashboard_market_snapshot
         if globals().get("SMART_PORTFOLIO") is not None:
-            payload["smartPortfolioCashSnapshot"] = _dashboard_pool_cash_snapshot
+            # Preserve the existing status contract. New account/position
+            # detail is served only by the authenticated fast dashboard route.
+            snapshot = _dashboard_pool_cash_snapshot
+            payload["smartPortfolioCashSnapshot"] = ({k: snapshot[k] for k in
+                ("ok", "checkedAt", "completedAt", "reason", "availableUsd", "usdToGbp",
+                 "positions", "openStockPositions", "stockLimit", "availableSlots")
+                if k in snapshot} if isinstance(snapshot, dict) else None)
 
     payload["botVersion"] = "v1.1-strict-profit-mode"
     payload.pop("tradeTimeline", None)

@@ -253,3 +253,15 @@ def market_intelligence(request: Request):
             "entryScanSymbols": sorted(admitted),
             "rows": [{**row, "entryStatus": "ENTRY_EVALUATION" if enabled and row["symbol"] in admitted else "RESEARCH_ONLY"}
                      for row in result.get("rows", [])]}
+
+# Read-only, authenticated, cache-only balances and inventory. This HTTP
+# request does not touch the broker, scanner, ownership ledger or database.
+@app.get("/v21/dashboard-snapshot")
+def live_dashboard_snapshot(request: Request):
+    _legacy.verify_api_key(request)
+    from fastapi.responses import JSONResponse
+    with _legacy._STATUS_LOCK:
+        snapshot = _legacy._dashboard_pool_cash_snapshot
+        enabled = _legacy.SMART_PORTFOLIO is not None
+    return JSONResponse({"enabled": enabled, "snapshot": snapshot if enabled else None},
+                        headers={"Cache-Control": "no-store"})

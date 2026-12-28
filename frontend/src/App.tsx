@@ -79,6 +79,12 @@ export default function App() {
   const accountEquityGbp = Number(bot.data?.account?.equity || 0) * bot.rate;
   const tradingCapitalGbp = Math.max(0, Number(profitVault?.accountEquityGbp || accountEquityGbp) - bankedProfitGbp);
   const maxPositions = Number(bot.data?.maxPositions || bot.positionSettings?.maxPositions || 0);
+  const live = bot.portfolioView;
+  const liveMoney = (value: number | null) => value == null || !Number.isFinite(value) ? "—" : live.rate == null ? usd(value) : gbp(value * live.rate);
+  const snapshotTime = live.checkedAt && Number.isFinite(Date.parse(live.checkedAt))
+    ? new Date(live.checkedAt).toLocaleTimeString("en-GB", {timeZone:"Europe/London"}) + " UK" : null;
+  const stockCount = live.active ? live.stockCount ?? "—" : bot.positions.length;
+  const stockMax = live.active ? live.stockLimit ?? "—" : maxPositions || "—";
 
   return <div className={`app ai-dashboard command-dashboard${isPhone ? " phone-layout" : ""}`}>
     <DashboardStyles />
@@ -88,17 +94,18 @@ export default function App() {
         <Header status={bot.status} data={bot.data} marketLabel={bot.marketLabel} onLogout={bot.secureLogout} />
 
         <section className="stats command-stats">
-          <Stat label="Equity" value={gbp(accountEquityGbp)} sub={usd(bot.data?.account?.equity)} />
-          <Stat label="Trading Capital" value={gbp(tradingCapitalGbp)} sub="Invested + free cash · vault excluded" />
-          <Stat label="Free Cash" value={gbp(displayedFreeCashGbp)} sub={bot.positions.length ? "Uninvested cash · position already open" : "Available for the next trade"} />
-          <Stat label="Today P&L" value={gbp(Number(bot.data?.account?.pnlDay || 0) * bot.rate)} sub="Since midnight" className={tone(bot.data?.account?.pnlDay)} />
+          <Stat label="Equity" value={live.active ? liveMoney(live.equityUsd) : gbp(accountEquityGbp)} sub={live.active ? live.equityUsd == null ? live.reason : usd(live.equityUsd) : usd(bot.data?.account?.equity)} />
+          <Stat label="Trading Capital" value={live.active ? liveMoney(live.tradingCapitalUsd) : gbp(tradingCapitalGbp)} sub="Invested + free cash · vault excluded" />
+          <Stat label="Free Cash" value={live.active ? liveMoney(live.freeCashUsd) : gbp(displayedFreeCashGbp)} sub={live.active ? live.cashUsd == null ? live.freeCashUsd == null ? live.reason : "Protected cash · broker details loading" : `Broker cash ${liveMoney(live.cashUsd)} · vault / order buffer excluded` : "Available for the next trade"} />
+          <Stat label="Today P&L" value={live.active ? liveMoney(live.pnlDayUsd) : gbp(Number(bot.data?.account?.pnlDay || 0) * bot.rate)} sub={live.active ? "vs. broker previous close" : "Since midnight"} className={live.active && live.pnlDayUsd == null ? "" : tone(live.active ? live.pnlDayUsd : bot.data?.account?.pnlDay)} />
           <Stat label="Gain/Loss vs Baseline" value={gbp(gainLossSinceBaselineUsd * bot.rate)} sub={`Reference baseline ${gbp(performanceBaselineUsd * bot.rate)} · Not verified lifetime deposits`} className={tone(gainLossSinceBaselineUsd)} />
-          <Stat label="Profit Vault" value={gbp(bankedProfitGbp)} sub="Protected realised profit" className={bankedProfitGbp > 0 ? "gain" : ""} />
-          <Stat label="Positions" value={`${bot.positions.length} / ${maxPositions || "—"}`} sub="Open / Max" />
+          <Stat label="Profit Vault" value={live.active ? liveMoney(live.vaultReserveUsd) : gbp(bankedProfitGbp)} sub="Protected realised profit" className={(live.active ? live.vaultReserveUsd ?? 0 : bankedProfitGbp) > 0 ? "gain" : ""} />
+          <Stat label="Positions" value={`${stockCount} / ${stockMax}`} sub={live.active ? "Stocks open / max · manual holdings included" : "Open / Max"} />
         </section>
+        {live.active && <p className="muted" role="status">{live.accountVerified && live.positionsVerified ? `Broker balances and holdings checked ${snapshotTime} · ${Math.max(0, Math.floor(live.ageMs/1000))}s ago` : `${live.reason}. ${snapshotTime ? "Last check " + snapshotTime : "Waiting for broker data"}.`}</p>}
 
         {tab === "overview" && <OverviewPage {...bot} positionGlowStyle={positionGlowStyle} onExportFullBot={() => setExportRequested(true)} exportBusy={exportRequested} />}
-        {tab === "positions" && <PositionsPage positions={bot.positions} rate={bot.rate} positionGlowStyle={positionGlowStyle} authToken={bot.authToken} />}
+        {tab === "positions" && <PositionsPage positions={bot.positions} portfolioView={bot.portfolioView} rate={bot.rate} positionGlowStyle={positionGlowStyle} authToken={bot.authToken} />}
         <Suspense fallback={<PageLoading />}>
           {tab === "portfolio" && <PortfolioPage authToken={bot.authToken} data={bot.data} connected={bot.status === "Connected"} />}
           {tab === "reports" && <ReportsPage reports={bot.reports} data={bot.data} rate={bot.rate} closedTrades={bot.closedTrades} chartCurrency={bot.chartCurrency} setChartCurrency={bot.setChartCurrency} reportsLoading={bot.reportsLoading} reportsError={bot.reportsError} reportsUpdatedAt={bot.reportsUpdatedAt} loadReports={bot.loadReports} authToken={bot.authToken} />}
