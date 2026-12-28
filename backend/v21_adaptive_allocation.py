@@ -8,7 +8,8 @@ from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from backend.stock_buy_risk import ROUND_TRIP_COST_ALLOWANCE
 
 CENT = Decimal("0.01")
-VERSION = "V21_ADAPTIVE"
+VERSION = "V21_4_ADAPTIVE"
+MAX_MULTIPLIER_UPLIFT = Decimal("3")
 MIN_CURVE_SAMPLES = 3
 
 
@@ -20,6 +21,19 @@ def number(value, low=0, high=None):
     if not result.is_finite() or result < low or (high is not None and result > high):
         raise ValueError("BUY BLOCKED | invalid adaptive allocation evidence")
     return result
+
+
+def allocation_multiplier(base_multiplier, *, legacy_cash_limit):
+    """Bounded, monotonic sizing curve; no automatic minimum exposure.
+
+    Preserve the old allocation when the user has not opted in to a higher
+    equity ceiling. Otherwise soften the compounded haircut, with a maximum
+    threefold increase and no change to the gross cash/equity budget.
+    """
+    base = number(base_multiplier, 0, 1)
+    if legacy_cash_limit:
+        return base
+    return min(base.sqrt(), base * MAX_MULTIPLIER_UPLIFT, Decimal(1))
 
 
 def size_order(*, config, equity, protected_cash, scan, requested=None):
@@ -50,7 +64,8 @@ def size_order(*, config, equity, protected_cash, scan, requested=None):
     risk_factor = (Decimal(1) / (1 + volatility / Decimal(".003")
                    + drawdown / Decimal(".02") + spread / Decimal(".005")))
     sample_factor = min(Decimal(1), samples / 12)
-    multiplier = strength * risk_factor * (Decimal(".5") + sample_factor / 2)
+    base_multiplier = strength * risk_factor * (Decimal(".5") + sample_factor / 2)
+    multiplier = allocation_multiplier(base_multiplier, legacy_cash_limit=config.legacy_cash_limit)
     cash = number(protected_cash)
     equity = number(equity)
     gross_budget = min(equity * config.equity_cap, cash / contenders)
@@ -62,7 +77,10 @@ def size_order(*, config, equity, protected_cash, scan, requested=None):
     amount = amount.quantize(CENT, rounding=ROUND_DOWN)
     return {"notionalUsd": float(amount), "strength": float(strength),
             "riskFactor": float(risk_factor), "sampleFactor": float(sample_factor),
-            "multiplier": float(multiplier), "grossBudgetUsd": float(gross_budget),
+            "multiplier": float(multiplier), "baseMultiplier": float(base_multiplier),
+            "allocationCurve": "legacy_linear" if config.legacy_cash_limit else "bounded_square_root",
+            "maxMultiplierUplift": 1 if config.legacy_cash_limit else float(MAX_MULTIPLIER_UPLIFT),
+            "grossBudgetUsd": float(gross_budget),
             "observedVolatilityPct": float(volatility * 100),
             "observedDrawdownPct": float(drawdown * 100), "spreadPct": float(spread * 100),
             "qualifiedBudgetCount": int(contenders)}

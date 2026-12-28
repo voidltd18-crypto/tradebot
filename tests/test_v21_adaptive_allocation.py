@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from backend.smart_portfolio import PoolConfig, save_pool_settings, load_pool_config
 from backend.stock_buy_risk import cap_stock_buy_notional
-from backend.v21_adaptive_allocation import VERSION, size_order
+from backend.v21_adaptive_allocation import VERSION, size_order, allocation_multiplier, MAX_MULTIPLIER_UPLIFT
 
 
 def scan(config, symbol="MP", score=.9, confidence=.9, volatility=.001, drawdown=.002,
@@ -29,6 +29,45 @@ class AdaptiveAllocationTests(unittest.TestCase):
         config = config or self.config
         return size_order(config=config, equity=750, protected_cash=cash,
                           scan=source or scan(config), requested=requested)["notionalUsd"]
+
+    def test_new_curve_softens_compounded_haircuts_without_a_floor(self):
+        previous = Decimal(0)
+        for step in range(1001):
+            base = Decimal(step) / 1000
+            result = allocation_multiplier(base, legacy_cash_limit=False)
+            self.assertGreaterEqual(result, previous)
+            self.assertGreaterEqual(result, base)
+            self.assertLessEqual(result, min(Decimal(1), base * MAX_MULTIPLIER_UPLIFT))
+            self.assertEqual(allocation_multiplier(base, legacy_cash_limit=True), base)
+            previous = result
+        self.assertEqual(allocation_multiplier(0, legacy_cash_limit=False), 0)
+        self.assertEqual(allocation_multiplier(1, legacy_cash_limit=False), 1)
+        self.assertEqual(allocation_multiplier(Decimal(".0001"), legacy_cash_limit=False), Decimal(".0003"))
+
+    def test_typical_low_multiplier_examples(self):
+        # Synthetic rounded multiplier examples, not real trade/order identifiers.
+        for base in (Decimal(".14"), Decimal(".15"), Decimal(".16")):
+            new = allocation_multiplier(base, legacy_cash_limit=False)
+            self.assertGreater(new, base * 2)
+            self.assertLess(new, base * 3)
+            self.assertGreater(new, Decimal(".37"))
+            self.assertLess(new, Decimal(".41"))
+
+    def test_new_curve_audit_and_zero_cash_or_strength(self):
+        result = self.allocate_result()
+        self.assertEqual(result["allocationCurve"], "bounded_square_root")
+        self.assertGreater(result["multiplier"], result["baseMultiplier"])
+        self.assertLessEqual(result["notionalUsd"] * 1.003, 187.5)
+        old = PoolConfig(adaptive=True)
+        old_result = self.allocate_result(config=old)
+        self.assertEqual(old_result["allocationCurve"], "legacy_linear")
+        self.assertEqual(old_result["baseMultiplier"], old_result["multiplier"])
+        self.assertEqual(self.allocate(scan(self.config, score=0, confidence=0)), 0)
+        self.assertEqual(self.allocate(cash=0), 0)
+
+    def allocate_result(self, config=None):
+        config = config or self.config
+        return size_order(config=config, equity=750, protected_cash=750, scan=scan(config))
 
     def test_score_increases_allocation(self):
         self.assertGreater(self.allocate(scan(self.config, score=.9)), self.allocate(scan(self.config, score=.6)))
