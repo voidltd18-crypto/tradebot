@@ -19,7 +19,16 @@ NY = ZoneInfo('America/New_York')
 # Alpaca's us_equity class also includes exchange-traded products. Avoid
 # obvious funds, trusts, warrants, rights and leveraged/inverse products.
 # A name screen is conservative but cannot perfectly classify every issuer.
-NON_COMMON = re.compile(r'\b(?:ETF|ETN|ETP|FUND|TRUST|WARRANTS?|RIGHTS?|PREFERRED|PREFERENCE|NOTES?|UNITS?|INVERSE|LEVERAGED|[234]X|SPAC)\b',re.I)
+NON_COMMON = re.compile(
+    r'\b(?:ETF|ETN|ETP|FUND|TRUST|WARRANTS?|RIGHTS?|PREFERRED|PREFERENCE|NOTES?|UNITS?|'
+    r'INVERSE|LEVERAGED|[234]X|SPAC|PROSHARES|DIREXION|GRANITESHARES|ULTRAPRO|'
+    r'ULTRASHORT|ULTRA\s+SHORT|DAILY\s+(?:BULL|BEAR)|ISHARES|SPDR|VANECK|'
+    r'VELOCITYSHARES|TRADR|DEFIANCE\s+DAILY|T-REX\s+[234]X)\b', re.I)
+# Explicitly exclude commonly encountered daily-reset products even if the
+# provider changes or truncates their name. This is not an exhaustive list.
+NON_COMMON_TICKERS = frozenset(('SQQQ','TQQQ','SOXS','SOXL','SPXS','SPXL','UPRO','SPXU',
+                                'SH','PSQ','QID','QLD','SDS','SSO','UVXY','SVXY'))
+
 
 
 def ordinary_equity_name(name):
@@ -50,7 +59,7 @@ def discoverable_symbols(snapshot, *, configured_symbols, excluded_symbols, enab
         sym = row.get('symbol')
         if not isinstance(sym,str) or not re.fullmatch(r'[A-Z]{1,5}(?:[.-][A-Z])?',sym):
             continue
-        if sym in excluded_symbols or sym in admitted or row.get('brokerFractionable') is not True:
+        if sym in NON_COMMON_TICKERS or sym in excluded_symbols or sym in admitted or row.get('brokerFractionable') is not True:
             continue
         if row.get('feed') != 'iex' or not ordinary_equity_name(row.get('name')):
             continue
@@ -67,7 +76,7 @@ def discoverable_symbols(snapshot, *, configured_symbols, excluded_symbols, enab
 
 def verify_discovery_asset(asset):
     exchange = getattr(asset.exchange, 'value', asset.exchange)
-    if str(exchange).upper() not in EXCHANGES or not ordinary_equity_name(getattr(asset,'name',None)):
+    if getattr(asset, 'symbol', None) in NON_COMMON_TICKERS or str(exchange).upper() not in EXCHANGES or not ordinary_equity_name(getattr(asset,'name',None)):
         raise ValueError('BUY BLOCKED | V20 asset type or listing not verified')
 
 

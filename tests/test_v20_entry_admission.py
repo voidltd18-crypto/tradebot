@@ -87,6 +87,16 @@ class AdmissionTests(TestCase):
     def test_bounded_ranked_and_exclusions(self):
         data=snapshot(row('MSFT'),row('LCID'),row('QQQ','Invesco ETF'),row('BTC/USD'),row('MP'),row('USAR'),row('FANG'),row('LMT'),row('MP'))
         self.assertEqual(admitted(data),('MP','USAR','FANG'))
+    def test_leveraged_product_names_and_symbols_blocked(self):
+        data=snapshot(row('SQQQ','ProShares UltraPro Short QQQ'),
+                      row('SOXS','Generic Common Stock'),
+                      row('ZZZ','Direxion Daily Bear Shares'),
+                      row('MP'),row('FANG'))
+        self.assertEqual(admitted(data),('MP','FANG'))
+        asset=NS(symbol='SQQQ',exchange='NYSE',name='Generic Common Stock')
+        with self.assertRaises(ValueError): verify_discovery_asset(asset)
+        asset=NS(symbol='ZZZ',exchange='NYSE',name='ProShares UltraPro Short QQQ')
+        with self.assertRaises(ValueError): verify_discovery_asset(asset)
     def test_missing_stale_future_closed_or_empty_pool_fail_closed(self):
         good=snapshot(row('MP'))
         self.assertEqual(admitted(good,enabled=False),())
