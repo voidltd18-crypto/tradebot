@@ -195,6 +195,26 @@ export function useTradeBot(activeTab: Tab = "overview") {
     return () => window.clearInterval(timer);
   }, [authToken, fetchData]);
 
+  // The independent, cache-only radar never delays trading/portfolio polling.
+  useEffect(() => {
+    if (!authToken || activeTab !== "overview") return;
+    let cancelled = false;
+    let inFlight = false;
+    const poll = async () => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
+      try {
+        const result = await fetchJsonWithTimeout("/v20/market-intelligence", 8000);
+        if (!cancelled) setData(previous => ({ ...previous, marketIntelligenceV20: result }));
+      } catch {
+        if (!cancelled) setData(previous => ({ ...previous, marketIntelligenceV20: { status: "unavailable", rows: [] } }));
+      } finally { inFlight = false; }
+    };
+    void poll();
+    const timer = window.setInterval(poll, 15000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [authToken, activeTab, fetchJsonWithTimeout]);
+
   useEffect(() => {
     if (!authToken || activeTab !== "reports") return;
     // Reports are broker-fill accounting, not a one-shot snapshot. Keep them

@@ -220,3 +220,22 @@ def log_smart_portfolio_mode():
         print("SMART PORTFOLIO LIVE CONFIG | stock_limit=%s weight_pct=%s equity_cap_pct=%s execution_enabled=%s" %
               (settings["stockLimit"], settings["weightPct"], settings["equityCapPct"],
                settings["executionEnabled"]), flush=True)
+
+# V20 broad-market research runs independently of live entries and exits.
+from backend.v20_market_intelligence import MarketRadar as _MarketRadar
+_v20_radar = _MarketRadar(_legacy.API_KEY, _legacy.API_SECRET, _legacy.PAPER)
+
+@app.on_event("startup")
+def start_market_intelligence():
+    import os
+    if os.getenv("TRADEBOT_V20_RADAR_ENABLED", "true").lower() in ("1", "true", "yes", "on"):
+        _v20_radar.start()
+
+@app.on_event("shutdown")
+def stop_market_intelligence():
+    _v20_radar.stop.set()
+
+@app.get("/v20/market-intelligence")
+def market_intelligence(request: Request):
+    _legacy.verify_api_key(request)
+    return _v20_radar.snapshot()

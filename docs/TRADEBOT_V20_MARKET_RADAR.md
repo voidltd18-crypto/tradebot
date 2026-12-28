@@ -1,0 +1,9 @@
+# V20 Market Intelligence (research-only)
+
+Runs inside original TradeBot's existing Render service, independently of the stock execution loop. No SUPREME resources, new infrastructure, order calls, stock allowlist changes, risk changes or ownership changes. The existing live Smart Portfolio remains authoritative.
+
+Every five minutes, during a broker-confirmed open market, the radar requests Alpaca's stock movers and most-actives screens, rechecks its prior shortlist and screens 500 more exchange-listed tradable equities from a rotating asset inventory. Actual returned snapshots and rotation progress are reported, not assumed. The IEX feed is a single-venue view, not consolidated pricing. Screener access depends on the existing subscription; a failure is shown and rotation still works. ETFs and other exchange-listed equity instruments may be included where Alpaca classifies them as US equities. Fundamentals, sector classification, causal news sentiment and time-matched historical volume are not verified.
+
+Heuristic discovery filters (not backtested): $5–$800 price, positive 0.3–12% daily change, above VWAP by 0–3%, positive prior-day volume pace >= 0.7x (linear intraday approximation), <=0.35% quoted spread, $250k cumulative IEX dollar volume, no minute-bar drop beyond 0.3%. Trade, quote and minute bar need recent source timestamps. Company-related headlines are informational, not verified explanations for price movements. A shortlist can be empty. Ranking scores are not probabilities. Quotes are captured at scan time and are not order quotes.
+
+Authenticated cache-only GET `/v20/market-intelligence` feeds the Overview card. No dashboard action can place an order using the radar. Existing live gates, buy/sell behavior, profit targets, manual holding protection and account settings are unchanged. No historical performance claims. If needed, disable the worker using `TRADEBOT_V20_RADAR_ENABLED=false` on the next normal deploy.

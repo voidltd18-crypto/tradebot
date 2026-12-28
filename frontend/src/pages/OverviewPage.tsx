@@ -21,6 +21,20 @@ type StockScan = {
   rows: ScanDecision[];
 };
 
+function MarketRadar({ radar }: { radar?: any }) {
+  if (!radar) return null;
+  const rows = Array.isArray(radar.rows) ? radar.rows : [];
+  return <Card title="V20 · Market Intelligence" wide className="decision-card">
+    <p className="muted">Market-wide research shortlist only. Existing automatic stock entries are unchanged. Not a buy signal.</p>
+    <p className="muted">{radar.updatedAt ? new Date(radar.updatedAt).toLocaleTimeString("en-GB", {timeZone:"Europe/London"}) + " UK · " : ""}{String(radar.status || "waiting").replaceAll("_", " ")} · {radar.snapshotCount ?? 0}/{radar.requestedCount ?? 0} snapshots returned this scan · {radar.universeSize ?? 0} assets in rotating inventory · IEX quotes</p>
+    {Array.isArray(radar.errors) && radar.errors.length > 0 && <p className="muted">Data limitations: {radar.errors.join("; ")}</p>}
+    {rows.length ? <div className="table-wrap"><table className="compact-table">
+      <thead><tr><th>Stock</th><th>Price</th><th>Today</th><th>Rank score</th><th>Why shortlisted / related news</th></tr></thead>
+      <tbody>{rows.map((r:any) => <tr key={r.symbol}><td><b>{r.symbol}</b><br/><small>{r.name}</small></td><td>${Number(r.price).toFixed(2)}</td><td>{Number(r.changePct).toFixed(2)}%</td><td>{r.score}</td><td>{r.reason}<br/><small>Quote: {new Date(r.quoteTimestamp).toLocaleTimeString("en-GB", {timeZone:"Europe/London"})} UK</small>{r.news?.map((n:any,i:number) => <div key={i}><small>{n.source}: {n.headline}</small></div>)}</td></tr>)}</tbody>
+    </table></div> : <p className="muted">No current qualifying research candidates. Waiting for fresh market data.</p>}
+  </Card>;
+}
+
 function EntryGateDiagnostics({ symbols, scan, marketOpen }: {
   symbols: string[]; scan?: StockScan | null; marketOpen: boolean;
 }) {
@@ -180,6 +194,7 @@ export function OverviewPage({ data, banking, message, positions, trades, rate, 
       </Card>
     </section>
 
+    <MarketRadar radar={data?.marketIntelligenceV20} />
     <EntryGateDiagnostics symbols={data?.approvedStockSymbols || []} scan={data?.stockScan} marketOpen={market?.isOpen === true && !market?.fallbackActive} />
     <section className="grid two dashboard-detail-grid">
       <Card title="AI Brain" className="decision-card"><div className="ai-grid"><div><div className="ai-status-line"><span>Market view</span><b>{marketRegime}</b></div><div className="ai-status-line"><span>Risk</span><b>{riskLabel}</b></div><div className="ai-status-line"><span>Current action</span><b>{currentAction}</b></div><div className="ai-status-line"><span>Open positions</span><b>{stockPositions.length}/{maxPositions}</b></div></div><div><Meter value={aiConfidence} label="AI confidence"/><Meter value={botHealth} label="System health"/></div></div></Card>
