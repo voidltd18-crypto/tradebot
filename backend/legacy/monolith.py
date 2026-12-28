@@ -597,6 +597,7 @@ _STATUS_LOCK = threading.RLock()
 _dashboard_market_snapshot = None
 _dashboard_pool_cash_snapshot = None
 _dashboard_entry_scores = {}
+_dashboard_exit_evidence = {}
 _pool_full_status_event = threading.Event()
 _pool_full_status_lock = threading.Lock()
 _pool_full_status_scans = []
@@ -1335,10 +1336,11 @@ def refresh_dashboard_pool_cash():
                 _dashboard_pool_cash_snapshot = snapshot
                 if snapshot.get("ok"):
                     observed = {p["symbol"]: p for p in snapshot.get("positionDetails", [])}
-                    for symbol, evidence in list(_dashboard_entry_scores.items()):
-                        position = observed.get(symbol)
-                        if not position or position.get("qty") != evidence["qty"] or position.get("entry") != evidence["entry"]:
-                            _dashboard_entry_scores.pop(symbol, None)
+                    for cache in (_dashboard_entry_scores, _dashboard_exit_evidence):
+                        for symbol, evidence in list(cache.items()):
+                            position = observed.get(symbol)
+                            if not position or position.get("qty") != evidence["qty"] or position.get("entry") != evidence["entry"]:
+                                cache.pop(symbol, None)
             state = "ready" if snapshot.get("ok") else snapshot.get("reason", "unavailable")
             if state != last_state or time.monotonic() - last_log >= 60:
                 if snapshot.get("ok"):
@@ -1481,6 +1483,24 @@ def get_all_positions():
                 state[symbol]["highest_since_entry"] = max(
                     float(state[symbol].get("highest_since_entry") or 0), quote_price
                 )
+
+            # Read-only dashboard data from the existing quote/ownership checks.
+            # No additional broker calls; this cache cannot authorize orders.
+            if equity_position:
+                try:
+                    evidence = {
+                        "qty": qty, "entry": entry, "owned": owned_quantity is not None,
+                        "checkedAt": datetime.now(UTC).isoformat(),
+                        "bid": quote.get("bid") if (portfolio_quote_is_current(quote.get("timestamp"))
+                                   and 0 < quote.get("bid", 0) <= quote.get("ask", 0)) else None,
+                        "quoteTimestamp": quote.get("timestamp"),
+                    }
+                    with _STATUS_LOCK:
+                        _dashboard_exit_evidence[symbol] = evidence
+                except Exception:
+                    # Optional presentation must never affect position management.
+                    with _STATUS_LOCK:
+                        _dashboard_exit_evidence.pop(symbol, None)
 
             # V17.1: expose the same adaptive AI risk levels that the live exit
             # manager actually uses. This keeps the dashboard/replay chart from

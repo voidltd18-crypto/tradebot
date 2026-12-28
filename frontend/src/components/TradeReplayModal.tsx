@@ -1,118 +1,156 @@
 import { useEffect, useMemo, useState } from "react";
 import { CartesianGrid, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { API_URL, readJson } from "../lib/api";
-import { pct, usd } from "../lib/format";
+import { gbp, usd, pct } from "../lib/format";
+import { finiteValue, positiveValue, stockExitView, matchingReplayBasis } from "../lib/stockExitDisplay.mjs";
 import type { AnyObj } from "../lib/types";
 
 type ReplayTarget = { mode: "live"; symbol: string } | { mode: "closed"; symbol: string; tradeId: number };
 
-export function TradeReplayModal({ target, authToken, onClose }: { target: ReplayTarget | null; authToken: string; onClose: () => void }) {
-  const [payload, setPayload] = useState<AnyObj>({});
+const money = (value: unknown) => finiteValue(value) === null ? "—" : usd(value);
+const percent = (value: unknown) => finiteValue(value) === null ? "—" : pct(value);
+const signedMoney = (value: number | null, rate: number | null) => {
+  if (value === null) return "—";
+  const sign = value < 0 ? "-" : "+";
+  const dollars = sign + usd(Math.abs(value));
+  return rate !== null && rate > 0 ? sign + gbp(Math.abs(value) * rate) + " / " + dollars : dollars;
+};
+const ukTime = (value: any) => {
+  const d = new Date(String(value || ""));
+  return Number.isFinite(d.getTime()) ? d.toLocaleString("en-GB", {timeZone:"Europe/London", hour:"2-digit", minute:"2-digit", second:"2-digit"}) : "—";
+};
+
+export function TradeReplayModal({ target, authToken, onClose, livePosition, holdingsVerified=false, snapshotAt, rate=null }: {
+  target: ReplayTarget | null; authToken: string; onClose: () => void; livePosition?: AnyObj;
+  holdingsVerified?: boolean; snapshotAt?: string; rate?: number | null;
+}) {
+  const [result, setResult] = useState<{key:string; payload:AnyObj} | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const targetKey = target ? (target.mode === "live" ? "live:"+target.symbol : "closed:"+target.tradeId) : "";
+  const payload = result?.key === targetKey ? result.payload : {};
 
   useEffect(() => {
     if (!target) return;
-    let cancelled = false;
+    let cancelled = false, inFlight = false;
     let timer: number | undefined;
-
+    let controller: AbortController | undefined;
+    setError("");
     async function load() {
-      setLoading(true);
+      if (inFlight || cancelled || !target) return;
+      inFlight = true; setLoading(true);
+      controller = new AbortController();
       try {
         const path = target.mode === "live" ? `/trade-replay/live/${encodeURIComponent(target.symbol)}?limit=5000` : `/trade-replay/closed/${target.tradeId}?limit=5000`;
-        const res = await fetch(`${API_URL}${path}`, { cache: "no-store", headers: authToken ? { "X-Auth-Token": authToken, "x-api-key": authToken } : {} });
+        const res = await fetch(`${API_URL}${path}`, { cache: "no-store", signal:controller.signal, headers: authToken ? { "X-Auth-Token": authToken, "x-api-key": authToken } : {} });
         const json = await readJson(res);
         if (!res.ok || json?.ok === false) throw new Error(json?.message || json?.detail || "Replay unavailable");
-        if (!cancelled) { setPayload(json); setError(""); }
+        if (!cancelled) { setResult({key:targetKey,payload:json}); setError(""); }
       } catch (e: any) {
         if (!cancelled) setError(e?.message || "Replay unavailable");
       } finally {
+        inFlight = false;
         if (!cancelled) setLoading(false);
       }
     }
 
     load();
     if (target.mode === "live") timer = window.setInterval(load, 5000);
-    return () => { cancelled = true; if (timer) window.clearInterval(timer); };
-  }, [target, authToken]);
+    return () => { cancelled = true; controller?.abort(); if (timer) window.clearInterval(timer); };
+  }, [targetKey, authToken]);
 
-  const chart = useMemo(() => (Array.isArray(payload?.points) ? payload.points : []).map((p: AnyObj) => {
-    const dt = new Date(String(p.time || ""));
-    return {
-      ...p,
-      label: Number.isFinite(dt.getTime()) ? dt.toLocaleTimeString("en-GB", { timeZone: "Europe/London", hour: "2-digit", minute: "2-digit", second: "2-digit" }) : String(p.time || ""),
-      price: Number(p.price || 0),
-    };
-  }), [payload?.points]);
+  const chart = useMemo(() => (Array.isArray(payload?.points) ? payload.points : []).filter((p: AnyObj) => positiveValue(p.price) !== null).map((p: AnyObj) => ({
+    ...p, label:ukTime(p.time), price:p.price
+  })), [payload?.points]);
 
   if (!target) return null;
-  const stats = payload?.stats || {};
+  const live = target.mode === "live";
+  const position = live && holdingsVerified && livePosition?.symbol === target.symbol ? livePosition : undefined;
+  const exit = stockExitView(position);
   const session = payload?.session || {};
   const trade = payload?.trade || {};
-  const first = chart[0] || {};
-  const last = chart[chart.length - 1] || {};
-  const entry = Number(session.entryPrice || trade.entryPrice || first.entry || 0);
-  const current = Number(target.mode === "closed" ? (trade.exitPrice || session.exitPrice || last.price || 0) : (last.price || 0));
-  const pnlPct = entry > 0 && current > 0 ? ((current / entry) - 1) * 100 : Number(trade.pnlPct || last.pnlPct || 0);
-  const trailStart = Number(last.trailStart || first.trailStart || 0);
-  const trailFloor = Number(last.trailFloor || 0);
-  const stop = Number(last.stop || first.stop || 0);
-  const trailingActive = Boolean(last.trailingActive);
-  const runnerGrace = Boolean(last.runnerGrace || last.source === "runner-grace");
-  const peakExhaustion = Boolean(last.peakExhaustion || last.source === "peak-exhaustion");
+  const stats = payload?.stats || {};
+  const recordedEntry = positiveValue(session.entryPrice) ?? positiveValue(trade.entryPrice) ?? positiveValue(chart[0]?.entry);
+  const entry = live ? positiveValue(position?.entry) ?? recordedEntry : positiveValue(trade.entryPrice) ?? recordedEntry;
+  const last = chart.at(-1);
+  const current = live ? positiveValue(position?.price) : positiveValue(trade.exitPrice);
+  const historicalMismatch = !!(position && chart.length && !matchingReplayBasis(position,session));
+  const points = historicalMismatch ? [] : chart;
+  const pnlPct = live ? finiteValue(position?.pnlPct) : finiteValue(trade.pnlPct) ?? (entry && current ? (current/entry-1)*100 : null);
+  const targetPrice = exit?.targetPrice ?? null;
 
-  // V17.1.1: auto-zoom to the movement that matters while still keeping the
-  // trade's entry/risk/profit reference levels visible. This avoids a tiny
-  // $0.02 move being flattened inside an arbitrary multi-dollar axis.
-  const yValues: number[] = chart.map((p: AnyObj) => Number(p.price || 0)).filter((v: number) => Number.isFinite(v) && v > 0);
-  [entry, stop, trailStart, trailingActive ? trailFloor : 0].forEach((v) => { if (Number.isFinite(v) && v > 0) yValues.push(v); });
-  let yDomain: [number, number] | [string, string] = ["auto", "auto"];
+  const yValues = points.map((p: AnyObj) => p.price);
+  for (const n of [entry, current, targetPrice]) if (n !== null && n > 0) yValues.push(n);
+  let yDomain: [number, number] | [string, string] = ["auto","auto"];
   if (yValues.length) {
-    const low = Math.min(...yValues);
-    const high = Math.max(...yValues);
-    const spread = Math.max(high - low, Math.max(0.02, entry * 0.0025));
-    const pad = Math.max(spread * 0.12, Math.max(0.01, entry * 0.001));
-    yDomain = [Math.max(0, low - pad), high + pad];
+    const low = Math.min(...yValues), high = Math.max(...yValues);
+    const pad = Math.max((high-low)*.12, (entry ?? high)*.001, .02);
+    yDomain = [Math.max(0,low-pad),high+pad];
   }
 
+  const profitReached = exit?.state === "TARGET REACHED — CHECKS REQUIRED";
+  const hasExitDetails = !!exit;
+  const netTarget = exit ? finiteValue(exit.netTargetPct) : null;
+  const estimatedCost = exit ? finiteValue(exit.estimatedCostPct) : null;
+
   return <div className="replay-backdrop" onMouseDown={onClose}>
-    <section className="replay-modal" onMouseDown={(e) => e.stopPropagation()}>
+    <section className="replay-modal" role="dialog" aria-modal="true" aria-label={`${target.symbol} trade chart`} onMouseDown={(e) => e.stopPropagation()}>
       <div className="replay-header">
-        <div><span className="replay-kicker">{target.mode === "live" ? "LIVE TRADE" : "SAVED TRADE REPLAY"}</span><h2>{target.symbol} Price Movement</h2></div>
-        <button className="replay-close" onClick={onClose}>×</button>
+        <div><span className="replay-kicker">{live ? "LIVE STOCK POSITION" : "COMPLETED TRADE REPLAY"}</span><h2>{target.symbol} Price Movement</h2></div>
+        <button className="replay-close" aria-label="Close trade chart" onClick={onClose}>×</button>
       </div>
 
-      <div className="replay-stats">
-        <div><span>Entry</span><b>{usd(entry)}</b></div>
-        <div><span>{target.mode === "live" ? "Current" : "Exit"}</span><b>{usd(current)}</b></div>
-        <div><span>Peak recorded</span><b>{usd(stats.peak)}</b></div>
-        <div><span>PnL</span><b className={pnlPct >= 0 ? "profit" : "loss"}>{pct(pnlPct)}</b></div>
-        <div><span>Exit state</span><b>{runnerGrace ? `RUNNER GRACE ${usd(trailFloor)}` : (peakExhaustion ? `PEAK EXHAUSTION ARMED` : (trailingActive ? `TRAIL ACTIVE ${usd(trailFloor)}` : `Trail starts ${usd(trailStart)}`))}</b></div>
+      {live && <div className={`trade-exit-summary ${profitReached ? "target-reached" : ""}`}>
+        <div className="trade-exit-top">
+          <div><small>Automatic sell target</small><strong>{money(targetPrice)}</strong></div>
+          <div><b>{exit?.state ?? (holdingsVerified && !position ? "POSITION NO LONGER OPEN" : "EXIT DATA UNAVAILABLE")}</b>
+            <p>{exit?.reason ?? (holdingsVerified && !position ? "The broker no longer reports this holding. Check Reports for any completed sale." : "Waiting for verified broker position and exit details.")}</p></div>
+        </div>
+        {hasExitDetails && <>
+          <div className="trade-exit-progress-label"><span>Price progress towards sell target</span><b>{exit.progressPct === null ? "—" : exit.progressPct.toFixed(1)+"%"}</b></div>
+          <div className="trade-exit-track" role="progressbar" aria-label="Price progress towards sell target" aria-valuemin={0} aria-valuemax={100} aria-valuenow={exit.progressPct ?? undefined}>
+            <div style={{width:`${exit.progressPct ?? 0}%`}} />
+          </div>
+          <div className="trade-exit-detail-grid">
+            <div><span>Price gap to target</span><b>{money(exit.priceRemaining)}{exit.percentRemaining === null ? "" : " ("+pct(exit.percentRemaining)+")"}</b></div>
+            <div><span>Latest buyer bid</span><b>{money(exit.currentBid)}</b><small>{exit.bidAt ? "Quote "+ukTime(exit.bidAt)+" UK" : "Waiting for fresh bid"}</small></div>
+            <div><span>Est. profit at target</span><b className="profit">{signedMoney(exit.estimatedNetPnlAtTarget,rate)}</b><small>{netTarget === null ? "" : netTarget+"% net target; costs estimated"}</small></div>
+          </div>
+          <p className="trade-exit-note">A sell may be submitted when the buyer bid reaches the target and the broker checks pass. A price crossing is not a confirmed sale. No automatic stop-loss or trailing exit is used for this stock policy.</p>
+        </>}
+      </div>}
+
+      <div className="replay-stats trade-replay-stats">
+        <div><span>{position ? "Buy price (broker)" : "Recorded entry"}</span><b>{money(entry)}</b></div>
+        <div><span>{live ? "Current price (broker)" : "Actual exit price"}</span><b>{money(current)}</b></div>
+        <div><span>Peak recorded</span><b>{historicalMismatch ? "—" : money(positiveValue(stats.peak))}</b></div>
+        <div><span>{live ? "Current price change (gross)" : "Recorded return"}</span><b className={pnlPct !== null && pnlPct < 0 ? "loss" : "profit"}>{percent(pnlPct)}</b></div>
+        {live && <div><span>Est. current P&L after {estimatedCost === null ? "assumed" : estimatedCost+"%"} costs</span><b className={(exit?.estimatedNetPnl ?? 0) < 0 ? "loss" : "profit"}>{signedMoney(exit?.estimatedNetPnl ?? null,rate)}</b></div>}
       </div>
+      {live && <p className="muted replay-snapshot-note">Broker snapshot: {position && snapshotAt ? ukTime(snapshotAt)+" UK" : "unverified"} · Chart records observed prices, not guaranteed executable bids.</p>}
+      {historicalMismatch && <p className="notice">Waiting for a recording matching the current broker entry price.</p>}
+      {loading && !points.length && !historicalMismatch && <p className="muted">Loading recorded movement…</p>}
+      {error && <p className="notice loss">Chart history: {error}</p>}
+      {!loading && !error && !points.length && !historicalMismatch && <p className="notice">{payload?.message || "No recorded price points yet."}</p>}
 
-      {loading && !chart.length && <p className="muted">Loading recorded movement…</p>}
-      {error && <p className="notice loss">{error}</p>}
-      {!loading && !error && !chart.length && <p className="notice">{payload?.message || "No recorded price points yet. Recording begins automatically while positions are open."}</p>}
-
-      {chart.length > 0 && <>
-        <div className="replay-chart">
+      {points.length > 0 && <>
+        <div className="replay-chart clear-replay-chart">
           <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={chart} margin={{ top: 12, right: 24, bottom: 8, left: 8 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#263450" />
-              <XAxis dataKey="label" stroke="#94a3b8" minTickGap={28} />
-              <YAxis stroke="#94a3b8" domain={yDomain as any} allowDataOverflow={false} tickFormatter={(v) => `$${Number(v).toFixed(2)}`} />
-              <Tooltip labelFormatter={(label) => `Time ${label}`} formatter={(value: any, name: any) => [usd(value), name === "price" ? "Price" : name]} />
-              {entry > 0 && <ReferenceLine y={entry} stroke="#38bdf8" strokeDasharray="6 5" label={{ value: `Entry ${usd(entry)}`, fill: "#7dd3fc", position: "insideTopLeft" }} />}
-              {trailStart > 0 && <ReferenceLine y={trailStart} stroke="#facc15" strokeDasharray="6 5" label={{ value: `Trail start ${usd(trailStart)}`, fill: "#fde047", position: "insideTopRight" }} />}
-              {stop > 0 && <ReferenceLine y={stop} stroke="#fb7185" strokeDasharray="5 5" label={{ value: `Stop ${usd(stop)}`, fill: "#fda4af", position: "insideBottomLeft" }} />}
-              {trailingActive && trailFloor > 0 && <ReferenceLine y={trailFloor} stroke="#22c55e" strokeDasharray="4 4" label={{ value: `Trail floor ${usd(trailFloor)}`, fill: "#4ade80", position: "insideBottomRight" }} />}
-              <Line type="monotone" dataKey="price" stroke="#22c55e" strokeWidth={3} dot={false} isAnimationActive={false} />
+            <LineChart data={points} margin={{top:14,right:24,bottom:8,left:8}}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#263450"/>
+              <XAxis dataKey="label" stroke="#94a3b8" minTickGap={28}/>
+              <YAxis stroke="#94a3b8" domain={yDomain as any} allowDataOverflow={false} tickFormatter={(v) => usd(v)}/>
+              <Tooltip labelFormatter={(label) => `Time ${label}`} formatter={(value:any) => [money(value),"Recorded price"]}/>
+              {entry !== null && <ReferenceLine y={entry} stroke="#38bdf8" strokeDasharray="6 5" label={{value:`Buy price ${usd(entry)}`,fill:"#7dd3fc",position:"insideTopLeft"}}/>}
+              {live && targetPrice !== null && <ReferenceLine y={targetPrice} stroke="#facc15" strokeDasharray="6 5" label={{value:`SELL TARGET ${usd(targetPrice)}`,fill:"#fde047",position:"insideTopRight"}}/>}
+              {!live && current !== null && <ReferenceLine y={current} stroke="#facc15" strokeDasharray="6 5" label={{value:`Actual exit ${usd(current)}`,fill:"#fde047",position:"insideTopRight"}}/>}
+              <Line type="monotone" dataKey="price" stroke="#22c55e" strokeWidth={3} dot={false} isAnimationActive={false}/>
             </LineChart>
           </ResponsiveContainer>
         </div>
         <div className="replay-footer">
-          <span>{chart.length} saved points · recording every ~{Number(payload?.sampleSeconds || 10)} seconds · live refresh 5 seconds</span>
-          <span>{session.startedAt ? `Recording since ${new Date(session.startedAt).toLocaleString("en-GB", { timeZone: "Europe/London" })}` : ""}</span>
+          <span>{points.length} recorded prices · latest {ukTime(last?.time)} UK{live ? " · refresh 5 seconds" : ""}</span>
+          <span>{session.startedAt ? `Recording since ${new Date(session.startedAt).toLocaleString("en-GB",{timeZone:"Europe/London"})} UK` : ""}</span>
         </div>
       </>}
     </section>

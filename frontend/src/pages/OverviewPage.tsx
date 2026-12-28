@@ -183,6 +183,10 @@ export function OverviewPage({ data, banking, message, positions, portfolioView,
               <p>Position value <b>{liveMoney(p.marketValue)}</b></p>
               <p title="Original portfolio selection score at the verified bot purchase; not today's rating or a probability of profit.">Buy score <b style={{color:"#93c5fd"}}>{validScore ? score.toFixed(3) : "—"}</b></p>
               {validScore && validConfidence && <p>Entry confidence <b>{(confidence * 100).toFixed(0)}%</b></p>}
+              {p.exitDisplay?.policy === "PROFIT_ONLY" && <>
+                <p>Sell target (USD) <b style={{color:"#fde047"}}>{p.exitDisplay.targetPrice == null ? "—" : usd(p.exitDisplay.targetPrice)}</b></p>
+                <small className="muted">{p.exitDisplay.state}</small>
+              </>}
               {!validScore && <small className="muted">Entry score unavailable</small>}
             </div>
             <div className="position-side"><b className={tone(p.pnl)}>PnL {liveMoney(p.pnl)}<br />{p.pnlPct == null ? "—" : pct(p.pnlPct)}</b></div>

@@ -400,3 +400,20 @@
 /* V18.2.23 Pointer Trade Explorer */
 .interactive-equity-chart { cursor: crosshair; touch-action: manipulation; user-select: none; }
 .chart-trade-selection small { display:block; margin-top:4px; color:#38bdf8; font-size:11px; line-height:1.35; }
+
+/* Live stock exits: one explicit profit target rather than obsolete trail/stop lines. */
+.trade-exit-summary{margin-top:16px;padding:16px;border:1px solid #665226;background:#171c2a;border-radius:15px}
+.trade-exit-summary.target-reached{border-color:#30a46c;background:#102c27}
+.trade-exit-top{display:grid;grid-template-columns:minmax(125px,1fr) minmax(0,2.3fr);gap:16px;align-items:center}
+.trade-exit-top small,.trade-exit-top strong{display:block}.trade-exit-top small{color:#bdc9dc;font-size:.82rem}
+.trade-exit-top strong{font-size:1.8rem;color:#fde047;letter-spacing:-.025em}.trade-exit-top p{margin:5px 0 0;color:#bdc9dc;font-size:.85rem;line-height:1.4}
+.trade-exit-progress-label{display:flex;justify-content:space-between;gap:10px;color:#cbd5e1;margin:12px 0 6px;font-size:.82rem}
+.trade-exit-track{height:9px;border-radius:10px;background:#27354b;overflow:hidden}.trade-exit-track>div{height:100%;background:#34d399;border-radius:10px;transition:width .2s}
+.trade-exit-detail-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:12px}
+.trade-exit-detail-grid>div{padding:9px 10px;background:#0e1728;border-radius:9px;border:1px solid #2a3650;min-width:0}
+.trade-exit-detail-grid span,.trade-exit-detail-grid small{display:block;font-size:.78rem;color:#a5b4cc}.trade-exit-detail-grid b{display:block;margin:4px 0;font-size:1rem;overflow-wrap:anywhere}
+.trade-exit-note{color:#a5b4cc;font-size:.78rem;line-height:1.4;margin:12px 0 0}
+.replay-modal .trade-replay-stats{grid-template-columns:repeat(auto-fit,minmax(min(138px,100%),1fr));gap:9px;margin:12px 0 8px}
+.replay-modal .trade-replay-stats b{overflow-wrap:anywhere}.replay-snapshot-note{font-size:.78rem;margin:6px 0 10px}
+.replay-modal .clear-replay-chart{height:clamp(270px,39vh,430px)}
+@media(max-width:620px){.trade-exit-top{grid-template-columns:1fr;gap:8px}.trade-exit-detail-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.trade-exit-detail-grid>div:last-child{grid-column:1/-1}.replay-modal .trade-replay-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.replay-modal{padding:14px}.trade-exit-summary{padding:12px}}
