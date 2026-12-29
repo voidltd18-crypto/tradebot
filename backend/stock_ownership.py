@@ -226,24 +226,122 @@ def _resolved_closed_bot_cycle(connect, broker, symbol, intent):
         "terminalOrders":[(k,*v[:3],str(v[3])) for k,v in expected.items()]},default=str), "verified"
 
 
+def _resolved_external_flat_cycle(connect, broker, symbol, intent):
+    """Archive a historical reservation after an independently verified flat reset.
+
+    External trades never establish bot ownership. A complete, terminal broker
+    order history can establish only that an old reservation has ended. Do not
+    erase ambiguous, partially filled, nonterminal or inconsistent records.
+    """
+    account_id, client_id, notional, created = intent
+    if not _flat_and_clear(broker, symbol, account_id):
+        return None, "not_flat_or_open_order"
+    start = datetime.fromisoformat(created)
+    buy = broker.get_order_by_client_id(client_id)
+    bought = Decimal(str(buy.filled_qty))
+    if (not buy.id or buy.client_order_id != client_id or buy.symbol != symbol
+            or _value(buy.side) != "buy" or _value(buy.status) != "filled"
+            or buy.created_at < start or Decimal(str(buy.notional)) != Decimal(notional)
+            or not bought.is_finite() or bought <= 0):
+        return None, "original_purchase_unverified"
+    # This recovery path is for an external/manual close, not for replacing
+    # the stricter accounting recovery of a pending or recorded broker exit.
+    with closing(connect()) as conn:
+        linked = conn.execute("""SELECT 1 FROM stock_exit_intents WHERE buy_id=?
+            AND (terminal_status IS NULL OR terminal_status != 'not_submitted'
+                 OR broker_id IS NOT NULL OR filled IS NULL OR filled != '0') LIMIT 1""",
+            (client_id,)).fetchone()
+    if linked:
+        return None, "bot_exit_requires_existing_reconciliation"
+    orders = broker.get("/orders", data={"status":"all","symbols":symbol,
+        "after":created,"direction":"asc","limit":500})
+    if not isinstance(orders,list) or not orders or len(orders)>=500:
+        return None, "order_history_unavailable_or_truncated"
+    seen, clients, fills = set(), set(), []
+    original_seen = False
+    external_sell = False
+    for row in orders:
+        if not isinstance(row,dict):
+            return None, "order_history_malformed"
+        oid, cid = row.get("id"), row.get("client_order_id")
+        side,status = row.get("side"),row.get("status")
+        qty = Decimal(str(row.get("filled_qty")))
+        ordered_at = datetime.fromisoformat(row["created_at"])
+        if (not oid or not cid or oid in seen or cid in clients or row.get("symbol") != symbol
+                or side not in ("buy","sell") or status not in _TERMINAL_ORDER_STATUSES
+                or not qty.is_finite() or qty < 0 or ordered_at < start
+                or (status=="filled" and qty==0)):
+            return None, "order_history_identity_status_or_quantity_invalid"
+        seen.add(oid)
+        clients.add(cid)
+        # Require fully filled execution records in this alternative proof.
+        # Original partial fills and accounted bot exits use the earlier path.
+        if qty and status != "filled":
+            return None, "partially_filled_terminal_order"
+        detail = buy if cid==client_id else broker.get_order_by_client_id(cid)
+        if (str(detail.id)!=oid or detail.client_order_id!=cid
+                or detail.symbol!=symbol or _value(detail.side)!=side
+                or _value(detail.status)!=status
+                or Decimal(str(detail.filled_qty))!=qty
+                or detail.created_at!=ordered_at):
+            return None, "order_detail_disagrees"
+        if cid==client_id:
+            if oid!=str(buy.id) or side!="buy" or qty!=bought:
+                return None, "original_purchase_history_mismatch"
+            original_seen=True
+        elif cid.startswith(("tradebot-stock-","tradebot-exit-")):
+            # Another bot reservation or exit is not an external transaction
+            # and must be resolved through the appropriate ledger.
+            return None, "another_bot_order_in_history"
+        if qty:
+            filled_at=datetime.fromisoformat(row["filled_at"])
+            if detail.filled_at!=filled_at or filled_at<ordered_at:
+                return None, "fill_completion_time_unverified"
+            fills.append((filled_at,oid,side,qty))
+            if cid!=client_id and side=="sell":
+                external_sell=True
+    if not original_seen or not external_sell:
+        return None, "original_purchase_or_external_sell_missing"
+    inventory=Decimal(0)
+    # Refuse an ambiguous chronology of opposing orders with identical
+    # execution timestamps rather than guessing the direction of inventory.
+    sides_by_time={}
+    for stamp,oid,side,qty in sorted(fills):
+        if sides_by_time.setdefault(stamp,side)!=side:
+            return None, "ambiguous_execution_chronology"
+        inventory += qty if side=="buy" else -qty
+        if inventory<0:
+            return None, "inventory_sequence_negative"
+    if inventory!=0 or not _flat_and_clear(broker,symbol,account_id):
+        return None, "inventory_not_exactly_flat_or_state_changed"
+    return json.dumps({"method":"terminal_external_flat_order_history",
+        "originalOrderId":str(buy.id),"originalFilledQty":str(bought),
+        "terminalFillOrders":[(stamp.isoformat(),oid,side,str(qty)) for stamp,oid,side,qty in fills],
+        "ownershipGranted":False},default=str),"verified"
+
+
 def _flat_resolution(connect, broker, symbol, intent):
-    """Use the original activity proof first; only then try independently
-    verified, previously reconciled automated exit records."""
+    """Resolve only terminal, independently verified flat reservations."""
     try:
         proof = _resolved_buy(broker, symbol, intent)
         if proof:
             return proof
     except Exception as exc:
-        # Do not silently treat a broker timeout as a resolved intent.
         print(f"STOCK INTENT ACTIVITY CHECK | symbol={symbol} status=unverified type={type(exc).__name__}",flush=True)
     try:
         proof, reason = _resolved_closed_bot_cycle(connect, broker, symbol, intent)
-        if not proof:
-            print(f"STOCK INTENT RECONCILIATION | symbol={symbol} status=blocked reason={reason}",flush=True)
-        return proof
+        if proof:
+            return proof
     except Exception as exc:
-        print(f"STOCK INTENT RECONCILIATION | symbol={symbol} status=blocked reason=broker_or_ledger_error type={type(exc).__name__}",flush=True)
-        return None
+        reason = f"broker_or_ledger_error:{type(exc).__name__}"
+    try:
+        proof, external_reason = _resolved_external_flat_cycle(connect,broker,symbol,intent)
+        if proof:
+            return proof
+    except Exception as exc:
+        external_reason = f"broker_or_ledger_error:{type(exc).__name__}"
+    print(f"STOCK INTENT RECONCILIATION | symbol={symbol} status=blocked reason={reason} external_reason={external_reason}",flush=True)
+    return None
 
 
 def abort_unsubmitted_purchase(connect, client_id):
