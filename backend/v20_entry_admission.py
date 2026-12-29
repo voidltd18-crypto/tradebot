@@ -44,7 +44,7 @@ def discoverable_symbols(snapshot, *, configured_symbols, excluded_symbols, enab
     now = now or datetime.now(timezone.utc)
     if not enabled or not configured_symbols or not isinstance(snapshot,dict):
         return ()
-    if snapshot.get('status') != 'ready' or not fresh(snapshot.get('updatedAt'),now,MAX_RADAR_AGE_SECONDS):
+    if snapshot.get('session') == 'premarket' or snapshot.get('status') != 'ready' or not fresh(snapshot.get('updatedAt'),now,MAX_RADAR_AGE_SECONDS):
         return ()
     updated = stamp(snapshot.get('updatedAt'))
     if updated.astimezone(NY).date() != now.astimezone(NY).date():
@@ -61,7 +61,7 @@ def discoverable_symbols(snapshot, *, configured_symbols, excluded_symbols, enab
             continue
         if sym in NON_COMMON_TICKERS or sym in excluded_symbols or sym in admitted or row.get('brokerFractionable') is not True:
             continue
-        if row.get('feed') != 'iex' or not ordinary_equity_name(row.get('name')):
+        if row.get('session') == 'premarket' or row.get('feed') != 'iex' or not ordinary_equity_name(row.get('name')):
             continue
         if not fresh(row.get('quoteTimestamp'),now,MAX_RADAR_QUOTE_AGE_SECONDS):
             continue

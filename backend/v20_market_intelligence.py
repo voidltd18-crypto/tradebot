@@ -20,6 +20,9 @@ MAX_QUOTE_AGE = 120
 BATCH = 100
 ROTATING_COUNT = 500
 MAX_RANKED = 10
+PREMARKET_DELAY = 900
+PREMARKET_MAX_AGE = 300
+PREMARKET_OPEN_HOUR = 4
 DATA = 'https://data.alpaca.markets'
 EXCHANGES = {'NYSE', 'NASDAQ', 'AMEX', 'ARCA', 'BATS', 'NYSEARCA'}
 
@@ -53,12 +56,82 @@ def eligible_assets(assets):
             and re.fullmatch(r'[A-Z]{1,5}(?:[.-][A-Z])?', str(a.get('symbol') or ''))}.items())
 
 
+def regular_session_stamp(value, now):
+    ts = stamp(value)
+    if ts is None:
+        return False
+    local = ts.astimezone(NY)
+    return local.date() == now.astimezone(NY).date() and (local.hour, local.minute) >= (9, 30)
+
+
+def premarket_window(clock, now):
+    """Only start on a broker-confirmed trading date, before its scheduled open."""
+    if not isinstance(clock, dict) or clock.get('is_open') is not False:
+        return None
+    opened = stamp(clock.get('next_open'))
+    local = now.astimezone(NY)
+    if (opened is None or not fresh(clock.get('timestamp'), now, MAX_QUOTE_AGE)
+            or opened.astimezone(NY).date() != local.date()
+            or local.hour < PREMARKET_OPEN_HOUR or now >= opened):
+        return None
+    return opened
+
+
+def score_premarket(symbol, snap, now, previous_session, name='', sources=(), feed='delayed_sip'):
+    """Separate indicative rank: only session-stamped observations and prior-session close.
+
+    A daily bar for today may not exist before the bell. Here volume refers to the
+    observed latest minute only, never inferred full-session or relative volume.
+    """
+    if not isinstance(snap, dict) or feed not in {'delayed_sip', 'iex'}:
+        return None
+    delay = PREMARKET_DELAY if feed == 'delayed_sip' else 0
+    asof = now - timedelta(seconds=delay)
+    local = now.astimezone(NY)
+    start = local.replace(hour=PREMARKET_OPEN_HOUR, minute=0, second=0, microsecond=0)
+    end = local.replace(hour=9, minute=30, second=0, microsecond=0)
+    if not start <= asof < end:
+        return None
+    quote, trade, minute = (snap.get(k) or {} for k in ('latestQuote','latestTrade','minuteBar'))
+    for item in (quote, trade, minute):
+        ts = stamp(item.get('t'))
+        if ts is None or not start <= ts < end or not fresh(item.get('t'), asof, PREMARKET_MAX_AGE):
+            return None
+    # Alpaca may return the previous trading day in dailyBar OR prevDailyBar.
+    close = 0
+    for key in ('dailyBar', 'prevDailyBar'):
+        bar = snap.get(key) or {}
+        dt = stamp(bar.get('t'))
+        if dt and dt.astimezone(NY).date().isoformat() == previous_session:
+            close = number(bar.get('c'))
+            break
+    price, bid, ask = number(trade.get('p')), number(quote.get('bp')), number(quote.get('ap'))
+    vol, op, cl = (number(minute.get(k)) for k in ('v','o','c'))
+    if not (5 <= price <= 800 and 0 < bid <= ask and close > 0 and op > 0 and cl > 0 and vol > 0):
+        return None
+    spread = (ask-bid)/((ask+bid)/2)*100
+    change = (price/close-1)*100
+    minute_change = (cl/op-1)*100
+    turnover = vol * price
+    if spread > .75 or not .3 <= change <= 12 or minute_change < -.5 or turnover < 10000:
+        return None
+    score = min(change,6)*4 + min(25, math.log10(turnover)*4) - spread*20 - max(0,change-6)*3
+    return {'symbol':symbol,'name':name,'score':round(score,2),'price':round(price,4),
+            'changePct':round(change,2),'spreadPct':round(spread,3),
+            'minuteVolume':int(vol),'minuteDollarVolume':round(turnover,2),
+            'quoteTimestamp':quote['t'],'sources':sorted(sources),'feed':feed,
+            'dataDelaySeconds':delay,'session':'premarket','entryStatus':'RESEARCH_ONLY',
+            'reason':f'{change:+.2f}% vs prior close; {int(vol):,} shares in latest observed minute; {spread:.2f}% spread'}
+
+
 def score_snapshot(symbol, snap, now, name='', sources=()):
     if not isinstance(snap, dict):
         return None
     quote, trade = snap.get('latestQuote') or {}, snap.get('latestTrade') or {}
     day, prev, minute = snap.get('dailyBar') or {}, snap.get('prevDailyBar') or {}, snap.get('minuteBar') or {}
     if not (fresh(quote.get('t'), now) and fresh(trade.get('t'), now) and fresh(minute.get('t'), now, 180)):
+        return None
+    if not all(regular_session_stamp(item.get('t'), now) for item in (quote, trade, minute)):
         return None
     current_session = now.astimezone(NY).date()
     day_ts = stamp(day.get('t'))
@@ -88,7 +161,7 @@ def score_snapshot(symbol, snap, now, name='', sources=()):
     return {'symbol':symbol, 'name':name, 'score':round(score,2), 'price':round(price,4),
             'changePct':round(change,2), 'spreadPct':round(spread,3), 'vwapDistancePct':round(above,2),
             'volume':int(volume), 'volumePaceVsPreviousDay':round(pace,2), 'quoteTimestamp':quote['t'],
-            'sources':sorted(sources), 'feed':'iex', 'entryStatus':'RESEARCH_ONLY',
+            'sources':sorted(sources), 'feed':'iex', 'session':'regular', 'entryStatus':'RESEARCH_ONLY',
             'reason':f'{change:+.2f}% today; {above:.2f}% above VWAP; {pace:.1f}x prior-day volume pace; {spread:.2f}% spread'}
 
 
@@ -104,6 +177,9 @@ class MarketRadar:
         self.cursor = 0
         self.sweep = 0
         self.last_rows = []
+        self.premarket_day = None
+        self.previous_session = None
+        self.premarket_watch_symbols = []
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.thread = None
@@ -123,9 +199,16 @@ class MarketRadar:
         with self.lock:
             result = dict(self.result)
         now = self.now()
-        rows = [r for r in result.get('rows', []) if fresh(r.get('quoteTimestamp'), now, INTERVAL+MAX_QUOTE_AGE)]
-        if result.get('status') == 'ready' and not rows and result.get('rows'):
-            result['status'] = 'expired'
+        premarket = result.get('session') == 'premarket'
+        if premarket:
+            next_open = stamp(result.get('nextOpen'))
+            if next_open is None or now >= next_open or now.astimezone(NY).hour < PREMARKET_OPEN_HOUR:
+                result.update({'status':'waiting_regular','rows':[]})
+                return result
+        rows = [r for r in result.get('rows', []) if fresh(r.get('quoteTimestamp'), now,
+            INTERVAL + (PREMARKET_MAX_AGE + r.get('dataDelaySeconds',0) if premarket else MAX_QUOTE_AGE))]
+        if result.get('status') in {'ready','premarket_ready'} and not rows and result.get('rows'):
+            result['status'] = 'premarket_expired' if premarket else 'expired'
         result['rows'] = rows
         return result
 
@@ -140,8 +223,28 @@ class MarketRadar:
                 errors.append(f'{label}: {type(e).__name__} ({getattr(e,"code", "unavailable")})')
                 return None
         clock = read('clock', self.broker+'/v2/clock')
-        if not isinstance(clock, dict) or clock.get('is_open') is not True:
+        next_open = premarket_window(clock, now)
+        premarket = next_open is not None
+        if not premarket and (not isinstance(clock, dict) or clock.get('is_open') is not True):
             return {'status':'market_closed' if isinstance(clock, dict) and clock.get('is_open') is False else 'unverified', 'rows':[], 'errors':errors}
+        session = 'premarket' if premarket else 'regular'
+        feed = 'delayed_sip' if premarket else 'iex'
+        session_info = {'session':session, 'feed':feed, 'dataDelaySeconds':PREMARKET_DELAY if premarket else 0}
+        if premarket:
+            session_info['nextOpen'] = next_open.isoformat()
+            local = now.astimezone(NY)
+            day = local.date().isoformat()
+            if now - timedelta(seconds=PREMARKET_DELAY) < local.replace(hour=PREMARKET_OPEN_HOUR,minute=0,second=0,microsecond=0):
+                return {**session_info,'status':'premarket_waiting','rows':[],'errors':errors}
+            if self.premarket_day != day or not self.previous_session:
+                cal = read('calendar',self.broker+'/v2/calendar',{'start':(local.date()-timedelta(days=14)).isoformat(),'end':day})
+                dates = [row.get('date') for row in cal if isinstance(row,dict) and isinstance(row.get('date'),str)
+                         and re.fullmatch(r'\d{4}-\d{2}-\d{2}',row['date'])] if isinstance(cal,list) else []
+                past = [d for d in dates if d < day]
+                if day not in dates or not past:
+                    return {**session_info,'status':'premarket_unverified','rows':[],'errors':errors+['No verified previous trading session']}
+                self.premarket_day, self.previous_session = day, max(past)
+                self.premarket_watch_symbols = []
         if self.assets_at is None or now-self.assets_at > timedelta(hours=12):
             data = read('assets', self.broker+'/v2/assets', {'status':'active','asset_class':'us_equity'})
             if isinstance(data,list):
@@ -151,7 +254,7 @@ class MarketRadar:
                     self.fractionable = {a.get("symbol") for a in data if isinstance(a,dict) and a.get("fractionable") is True and a.get("symbol") in assets}
                     self.cursor = self.sweep = 0
         if not self.assets or self.assets_at is None or now-self.assets_at > timedelta(hours=24):
-            return {'status':'unverified','rows':[], 'errors':errors+['No verified asset inventory']}
+            return {**session_info,'status':'premarket_unverified' if premarket else 'unverified','rows':[], 'errors':errors+['No verified asset inventory']}
         symbols = list(self.assets)
         sources = {}
         def add(sym, source):
@@ -165,9 +268,25 @@ class MarketRadar:
                         add(r.get('symbol'),path)
             elif result is not None:
                 errors.append(path+': missing or stale provider timestamp')
+        # Overnight news can identify candidates even where market screeners have
+        # not published fresh results yet; headlines are not a buy signal.
+        if premarket:
+            articles = read('market-news',DATA+'/v1beta1/news',{'start':(now-timedelta(hours=24)).isoformat(),
+                'limit':50,'sort':'desc','include_content':'false'})
+            for a in (articles.get('news',[])[:50] if isinstance(articles,dict) and isinstance(articles.get('news'),list) else []):
+                if isinstance(a,dict) and fresh(a.get('created_at'),now,86400):
+                    for sym in (a['symbols'][:20] if isinstance(a.get('symbols'),list) else []):
+                        if isinstance(sym,str) and len(sources) < 250:
+                            add(sym,'overnight-news')
         # Revalidate the previous shortlist instead of allowing old quotes to rank.
         for r in self.last_rows:
             add(r['symbol'],'previous-shortlist')
+        # Freshly re-check the early shortlist through the first half-hour of
+        # the regular session, even if a prior cycle had no valid observations.
+        local = now.astimezone(NY)
+        if self.premarket_day == local.date().isoformat() and (premarket or (local.hour, local.minute) < (10, 0)):
+            for sym in self.premarket_watch_symbols:
+                add(sym,'premarket-watch')
         rotated = symbols[self.cursor:self.cursor+ROTATING_COUNT]
         for sym in rotated:
             add(sym,'rotating-universe')
@@ -177,7 +296,14 @@ class MarketRadar:
         for start in range(0,len(candidates),BATCH):
             batch = candidates[start:start+BATCH]
             requested += len(batch)
-            payload = read('snapshots', DATA+'/v2/stocks/snapshots',{'symbols':','.join(batch),'feed':'iex'})
+            payload = read('snapshots', DATA+'/v2/stocks/snapshots',{'symbols':','.join(batch),'feed':feed})
+            if premarket and start == 0 and payload is None and errors and ('(403)' in errors[-1] or '(400)' in errors[-1]):
+                # A rejected delayed feed never changes subscription or execution.
+                # Use the existing IEX entitlement, with the reduced coverage shown.
+                feed = 'iex'
+                session_info.update({'feed':feed,'dataDelaySeconds':0})
+                errors.append('Delayed SIP unavailable; using limited IEX pre-market coverage')
+                payload = read('snapshots',DATA+'/v2/stocks/snapshots',{'symbols':','.join(batch),'feed':feed})
             if not isinstance(payload,dict):
                 continue
             data = payload.get('snapshots',payload)
@@ -186,7 +312,8 @@ class MarketRadar:
             returned += sum(s in data for s in batch)
             covered += sum(s in data for s in batch if s in rotated)
             for sym in batch:
-                row = score_snapshot(sym,data.get(sym),self.now(),self.assets[sym],sources[sym])
+                row = (score_premarket(sym,data.get(sym),self.now(),self.previous_session,self.assets[sym],sources[sym],feed)
+                       if premarket else score_snapshot(sym,data.get(sym),self.now(),self.assets[sym],sources[sym]))
                 if row:
                     row["brokerFractionable"] = sym in self.fractionable
                     ranked.append(row)
@@ -208,10 +335,14 @@ class MarketRadar:
                                and fresh(a.get('created_at'),self.now(),86400)][:2]
                 row['newsStatus'] = 'related_headlines_only' if row['news'] else ('unavailable' if articles is None else 'none_returned')
         self.last_rows = top
-        return {'status':'ready' if returned else 'unverified','rows':top,'errors':errors,
+        if premarket and top:
+            self.premarket_watch_symbols = list(dict.fromkeys([r["symbol"] for r in top] + self.premarket_watch_symbols))[:20]
+        if premarket and self.now() >= next_open:
+            return {**session_info,'status':'waiting_regular','rows':[],'errors':errors}
+        return {**session_info,'status':('premarket_ready' if returned else 'premarket_unverified') if premarket else ('ready' if returned else 'unverified'),'rows':top,'errors':errors,
                 'universeSize':len(symbols),'requestedCount':requested,'snapshotCount':returned,
                 'rotationCursor':self.cursor,'rotationSnapshotsReceived':self.sweep,'lastCompletedSweepSnapshots':completed_sweep,
-                'qualifiedCount':len(ranked),'feed':'iex','rankingType':'heuristic_not_backtested'}
+                'qualifiedCount':len(ranked),'rankingType':'premarket_heuristic_not_backtested' if premarket else 'heuristic_not_backtested'}
 
     def run_once(self):
         try:
@@ -221,9 +352,9 @@ class MarketRadar:
         with self.lock:
             self.result = {**result,'version':'V20','readOnly':True,'automaticEntryEnabled':False,
                            'refreshSeconds':INTERVAL,'updatedAt':self.now().isoformat()}
-        print('V20 MARKET RADAR | status=%s universe=%s returned=%s qualified=%s top=%s errors=%s' % (
+        print('V20 MARKET RADAR | status=%s universe=%s returned=%s qualified=%s top=%s errors=%s session=%s feed=%s' % (
             result['status'],result.get('universeSize',0),result.get('snapshotCount',0),result.get('qualifiedCount',0),
-            ','.join(r['symbol'] for r in result['rows']),'; '.join(result.get('errors',[]))),flush=True)
+            ','.join(r['symbol'] for r in result['rows']),'; '.join(result.get('errors',[])),result.get('session','closed'),result.get('feed','none')),flush=True)
 
     def start(self):
         if self.thread and self.thread.is_alive():
@@ -231,6 +362,12 @@ class MarketRadar:
         def work():
             while not self.stop.is_set():
                 self.run_once()
-                self.stop.wait(INTERVAL)
+                # Revalidate after the bell rather than waiting out a full five-minute
+                # pre-market interval. Never admit the pre-market result itself.
+                next_open = stamp(self.result.get('nextOpen'))
+                wait = INTERVAL
+                if next_open is not None:
+                    wait = min(wait, max(1, (next_open + timedelta(seconds=60) - self.now()).total_seconds()))
+                self.stop.wait(wait)
         self.thread = threading.Thread(target=work,name='v20-read-only-market-radar',daemon=True)
         self.thread.start()

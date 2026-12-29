@@ -25,14 +25,21 @@ type StockScan = {
 function MarketRadar({ radar }: { radar?: any }) {
   if (!radar) return null;
   const rows = Array.isArray(radar.rows) ? radar.rows : [];
+  const premarket = radar.session === "premarket";
+  const waitingRegular = radar.status === "waiting_regular";
+  const delayMins = Number(radar.dataDelaySeconds || 0) / 60;
+  const feedLabel = radar.feed === "delayed_sip" ? "SIP · 15 min delayed" : radar.feed === "iex" ? "IEX · limited exchange coverage" : "Awaiting market data";
+  const openTime = radar.nextOpen ? new Date(radar.nextOpen).toLocaleTimeString("en-GB", {timeZone:"Europe/London",hour:"2-digit",minute:"2-digit"}) + " UK" : "market open";
   return <Card title="V20 · Market Intelligence" wide className="decision-card">
-    <p className="muted">{radar.automaticEntryEnabled ? "Market-wide discovery feeds the existing automatic entry gates. Shortlisting alone never submits an order." : "Market-wide research shortlist. Automatic discovery entries are not enabled."}</p>
-    <p className="muted">{radar.updatedAt ? new Date(radar.updatedAt).toLocaleTimeString("en-GB", {timeZone:"Europe/London"}) + " UK · " : ""}{String(radar.status || "waiting").replaceAll("_", " ")} · {radar.snapshotCount ?? 0}/{radar.requestedCount ?? 0} snapshots returned this scan · {radar.universeSize ?? 0} assets in rotating inventory · IEX quotes</p>
+    {premarket ? <p><b style={{color:"#fbbf24"}}>{waitingRegular ? "MARKET OPEN — RECHECKING" : "PRE-MARKET WATCHLIST"}</b> · {waitingRegular ? "Waiting for fresh regular-session data." : "Scanning early. No pre-market buy orders. Rechecked after " + openTime + "."}</p> :
+      <p className="muted">{radar.automaticEntryEnabled ? "Market-wide discovery feeds the existing automatic entry gates. Shortlisting alone never submits an order." : "Market-wide research shortlist. Automatic discovery entries are not enabled."}</p>}
+    {premarket && delayMins > 0 && !waitingRegular && <p className="muted">Prices and quotes are 15 minutes delayed; not live executable prices. The pre-market rank uses the latest observed minute's activity, not full-session volume or profit probability.</p>}
+    <p className="muted">{radar.updatedAt ? new Date(radar.updatedAt).toLocaleTimeString("en-GB", {timeZone:"Europe/London"}) + " UK · " : ""}{String(radar.status || "waiting").replaceAll("_", " ")} · {radar.snapshotCount ?? 0}/{radar.requestedCount ?? 0} snapshots returned this scan · {radar.universeSize ?? 0} assets in rotating inventory · {feedLabel}</p>
     {Array.isArray(radar.errors) && radar.errors.length > 0 && <p className="muted">Data limitations: {radar.errors.join("; ")}</p>}
     {rows.length ? <div className="table-wrap"><table className="compact-table">
-      <thead><tr><th>Stock</th><th>Price</th><th>Today</th><th>Rank score</th><th>Why shortlisted / related news</th></tr></thead>
-      <tbody>{rows.map((r:any) => <tr key={r.symbol}><td><b>{r.symbol}</b><br/><small>{r.name}</small><br/><small>{r.entryStatus === "ENTRY_EVALUATION" ? "Entry evaluation" : "Research only"}</small></td><td>${Number(r.price).toFixed(2)}</td><td>{Number(r.changePct).toFixed(2)}%</td><td>{r.score}</td><td>{r.reason}<br/><small>Quote: {new Date(r.quoteTimestamp).toLocaleTimeString("en-GB", {timeZone:"Europe/London"})} UK</small>{r.news?.map((n:any,i:number) => <div key={i}><small>{n.source}: {n.headline}</small></div>)}</td></tr>)}</tbody>
-    </table></div> : <p className="muted">No current qualifying research candidates. Waiting for fresh market data.</p>}
+      <thead><tr><th>Stock</th><th>Price</th><th>{premarket ? "Pre-market change" : "Today"}</th><th>{premarket ? "Pre-market rank" : "Rank score"}</th><th>Why shortlisted / related news</th></tr></thead>
+      <tbody>{rows.map((r:any) => <tr key={r.symbol}><td><b>{r.symbol}</b><br/><small>{r.name}</small><br/><small>{premarket ? "Watch · recheck at open" : r.entryStatus === "ENTRY_EVALUATION" ? "Entry evaluation" : "Research only"}</small></td><td>${Number(r.price).toFixed(2)}</td><td>{Number(r.changePct).toFixed(2)}%</td><td>{r.score}</td><td>{r.reason}<br/><small>Quote: {new Date(r.quoteTimestamp).toLocaleTimeString("en-GB", {timeZone:"Europe/London"})} UK</small>{r.news?.map((n:any,i:number) => <div key={i}><small>{n.source}: {n.headline}</small></div>)}</td></tr>)}</tbody>
+    </table></div> : <p className="muted">{premarket ? waitingRegular ? "Opening recheck in progress." : "No verified pre-market candidates yet. Data may be sparse or delayed." : "No current qualifying research candidates. Waiting for fresh market data."}</p>}
   </Card>;
 }
 
