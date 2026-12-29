@@ -68,7 +68,7 @@ class PremarketTests(unittest.TestCase):
                 self.assertEqual(params['feed'],'iex')
                 s=sample(t[0]);s['dailyBar']={'t':'2026-12-29T05:00:00Z','v':100000,'vw':31.4,'h':32,'l':31}
                 s['prevDailyBar']={'c':29.57,'v':4000000}
-                return {'IONQ':s}
+                return {'IONQ':s,'MP':{}}
             raise AssertionError(url)
         radar=MarketRadar('','',False,fetch,lambda:t[0]);radar.run_once()
         r=radar.snapshot()
