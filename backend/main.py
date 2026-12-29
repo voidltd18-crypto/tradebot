@@ -226,7 +226,7 @@ def log_smart_portfolio_mode():
 
 # V20 radar remains a read-only data worker; only the existing stock engine may submit orders.
 from backend.v20_market_intelligence import MarketRadar as _MarketRadar
-_v20_radar = _MarketRadar(_legacy.API_KEY, _legacy.API_SECRET, _legacy.PAPER)
+_v20_radar = _MarketRadar(_legacy.API_KEY, _legacy.API_SECRET, _legacy.PAPER, entry_scope=_legacy.v22_market_scope)
 _legacy._v20_radar_snapshot = _v20_radar.snapshot
 
 @app.on_event("startup")
@@ -243,14 +243,18 @@ def stop_market_intelligence():
 def market_intelligence(request: Request):
     _legacy.verify_api_key(request)
     result = _v20_radar.snapshot()
-    admitted = set(_legacy.v20_entry_symbols())
+    batch = _legacy.v22_current_entry_batch()
+    admitted = set(batch[1]) if batch is not None else set()
     settings = _smart_portfolio_settings_payload()
     import os
     enabled = bool(settings.get("executionEnabled") and settings.get("symbols") and not _legacy.manual_override
         and os.getenv("TRADEBOT_V20_RADAR_AUTO_ENTRY_ENABLED", "true").lower() in ("1", "true", "yes", "on")
         and not (_legacy.TRADEBOT_TWO_STOCK_MODE and not _legacy.TRADEBOT_PERFORMANCE_UNIVERSE_MODE))
     return {**result, "automaticEntryEnabled": enabled,
-            "entryScanSymbols": sorted(admitted),
+            "entryScanSymbols": list(batch[1]) if batch is not None else [],
+            "entryComparisonReady": batch is not None,
+            "entryRows": [{**row, "entryStatus": "ENTRY_EVALUATION" if enabled and row["symbol"] in admitted else "RESEARCH_ONLY"}
+                          for row in result.get("entryRows", [])],
             "rows": [{**row, "entryStatus": "ENTRY_EVALUATION" if enabled and row["symbol"] in admitted else "RESEARCH_ONLY"}
                      for row in result.get("rows", [])]}
 
