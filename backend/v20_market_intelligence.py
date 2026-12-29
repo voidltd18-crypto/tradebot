@@ -167,17 +167,19 @@ def score_snapshot(symbol, snap, now, name='', sources=()):
 
 
 class MarketRadar:
-    def __init__(self, key, secret, paper, getter=None, now=None):
+    def __init__(self, key, secret, paper, getter=None, now=None, entry_scope=None):
         self.headers = {'APCA-API-KEY-ID':key, 'APCA-API-SECRET-KEY':secret}
         self.broker = 'https://paper-api.alpaca.markets' if paper else 'https://api.alpaca.markets'
         self.get = getter or self._get
         self.now = now or (lambda: datetime.now(UTC))
+        self.entry_scope = entry_scope or (lambda: (set(), set()))
         self.assets = {}
         self.fractionable = set()
         self.assets_at = None
         self.cursor = 0
         self.sweep = 0
         self.last_rows = []
+        self.last_entry_rows = []
         self.premarket_day = None
         self.previous_session = None
         self.premarket_watch_symbols = []
@@ -204,13 +206,18 @@ class MarketRadar:
         if premarket:
             next_open = stamp(result.get('nextOpen'))
             if (next_open is not None and now >= next_open) or now.astimezone(NY).hour < PREMARKET_OPEN_HOUR:
-                result.update({'status':'waiting_regular','rows':[]})
+                result.update({'status':'waiting_regular','rows':[],'entryRows':[],'entryCoverageVerified':False})
                 return result
         rows = [r for r in result.get('rows', []) if fresh(r.get('quoteTimestamp'), now,
             INTERVAL + (PREMARKET_MAX_AGE + r.get('dataDelaySeconds',0) if premarket else MAX_QUOTE_AGE))]
         if result.get('status') in {'ready','premarket_ready'} and not rows and result.get('rows'):
             result['status'] = 'premarket_expired' if premarket else 'expired'
         result['rows'] = rows
+        entry_rows = result.get('entryRows', [])
+        if any(not fresh(r.get('quoteTimestamp'), now, INTERVAL + MAX_QUOTE_AGE) for r in entry_rows):
+            result.update({'entryRows':[],'entryCoverageVerified':False})
+        else:
+            result['entryRows'] = list(entry_rows)
         return result
 
     def scan(self):
@@ -267,6 +274,8 @@ class MarketRadar:
         if not self.assets or self.assets_at is None or now-self.assets_at > timedelta(hours=24):
             return {**session_info,'status':'premarket_unverified' if premarket else 'unverified','rows':[], 'errors':errors+['No verified asset inventory']}
         symbols = list(self.assets)
+        core, excluded = self.entry_scope() if not premarket else (set(), set())
+        core, excluded = set(core), set(excluded)
         sources = {}
         def add(sym, source):
             if sym in self.assets:
@@ -290,7 +299,7 @@ class MarketRadar:
                         if isinstance(sym,str) and len(sources) < 250:
                             add(sym,'overnight-news')
         # Revalidate the previous shortlist instead of allowing old quotes to rank.
-        for r in self.last_rows:
+        for r in self.last_rows + self.last_entry_rows:
             add(r['symbol'],'previous-shortlist')
         # Freshly re-check the early shortlist through the first half-hour of
         # the regular session, even if a prior cycle had no valid observations.
@@ -298,10 +307,16 @@ class MarketRadar:
         if self.premarket_day == local.date().isoformat() and (premarket or (local.hour, local.minute) < (10, 0)):
             for sym in self.premarket_watch_symbols:
                 add(sym,'premarket-watch')
+        # Core names are sampled too, but must earn their place in exactly the
+        # same prefilter and ranking as all other stocks.
+        if not premarket:
+            for sym in sorted(core):
+                add(sym, 'configured-core')
         rotated = symbols[self.cursor:self.cursor+ROTATING_COUNT]
         for sym in rotated:
             add(sym,'rotating-universe')
         requested, returned, covered, ranked = 0,0,0,[]
+        wider_returned, snapshot_failures = 0,0
         candidates = list(sources)
         # Screen the market movers first so a large inventory cannot starve them.
         for start in range(0,len(candidates),BATCH):
@@ -316,11 +331,14 @@ class MarketRadar:
                 errors.append('Delayed SIP unavailable; using limited IEX pre-market coverage')
                 payload = read('snapshots',DATA+'/v2/stocks/snapshots',{'symbols':','.join(batch),'feed':feed})
             if not isinstance(payload,dict):
+                snapshot_failures += 1
                 continue
             data = payload.get('snapshots',payload)
             if not isinstance(data,dict):
+                snapshot_failures += 1
                 continue
             returned += sum(s in data for s in batch)
+            wider_returned += sum(s in data and s not in core for s in batch)
             covered += sum(s in data for s in batch if s in rotated)
             for sym in batch:
                 row = (score_premarket(sym,data.get(sym),self.now(),self.previous_session,self.assets[sym],sources[sym],feed)
@@ -334,7 +352,16 @@ class MarketRadar:
         completed_sweep = self.sweep if self.cursor >= len(symbols) else None
         if completed_sweep is not None:
             self.cursor = self.sweep = 0
-        top = sorted(ranked,key=lambda r:(-r['score'],r['symbol']))[:MAX_RANKED]
+        ordered = sorted(ranked,key=lambda r:(-r['score'],r['symbol']))
+        top = ordered[:MAX_RANKED]
+        # Filter before limiting: an ETF, non-fractionable name or excluded
+        # stock must never consume the separate live-entry shortlist capacity.
+        from backend.v20_entry_admission import NON_COMMON_TICKERS, ordinary_equity_name, MAX_DISCOVERY_SLOTS
+        coverage_verified = (not premarket and requested > 0 and wider_returned > 0
+                             and snapshot_failures == 0 and returned >= .8 * requested)
+        entry_rows = [r for r in ordered if r['brokerFractionable']
+                      and r['symbol'] not in NON_COMMON_TICKERS and r['symbol'] not in excluded
+                      and ordinary_equity_name(r['name'])][:MAX_DISCOVERY_SLOTS] if coverage_verified else []
         if top:
             articles = read('news',DATA+'/v1beta1/news', {'symbols':','.join(r['symbol'] for r in top),
                 'start':(now-timedelta(hours=24)).isoformat(), 'limit':50,'sort':'desc','include_content':'false'})
@@ -346,6 +373,7 @@ class MarketRadar:
                                and fresh(a.get('created_at'),self.now(),86400)][:2]
                 row['newsStatus'] = 'related_headlines_only' if row['news'] else ('unavailable' if articles is None else 'none_returned')
         self.last_rows = top
+        self.last_entry_rows = entry_rows
         if premarket and top:
             self.premarket_watch_symbols = list(dict.fromkeys([r["symbol"] for r in top] + self.premarket_watch_symbols))[:20]
         if premarket and self.now() >= next_open:
@@ -353,7 +381,8 @@ class MarketRadar:
         return {**session_info,'status':('premarket_ready' if returned else 'premarket_unverified') if premarket else ('ready' if returned else 'unverified'),'rows':top,'errors':errors,
                 'universeSize':len(symbols),'requestedCount':requested,'snapshotCount':returned,
                 'rotationCursor':self.cursor,'rotationSnapshotsReceived':self.sweep,'lastCompletedSweepSnapshots':completed_sweep,
-                'qualifiedCount':len(ranked),'rankingType':'premarket_heuristic_not_backtested' if premarket else 'heuristic_not_backtested'}
+                'qualifiedCount':len(ranked),'entryRows':entry_rows,'entryCoverageVerified':coverage_verified,
+                'widerSnapshotCount':wider_returned,'entrySnapshotFailures':snapshot_failures,'rankingType':'premarket_heuristic_not_backtested' if premarket else 'heuristic_not_backtested'}
 
     def run_once(self):
         try:
@@ -366,6 +395,11 @@ class MarketRadar:
         print('V20 MARKET RADAR | status=%s universe=%s returned=%s qualified=%s top=%s errors=%s session=%s feed=%s' % (
             result['status'],result.get('universeSize',0),result.get('snapshotCount',0),result.get('qualifiedCount',0),
             ','.join(r['symbol'] for r in result['rows']),'; '.join(result.get('errors',[])),result.get('session','closed'),result.get('feed','none')),flush=True)
+
+        print('V22 MARKET ENTRY SHORTLIST | verified=%s requested=%s returned=%s wider=%s candidates=%s' % (
+            result.get('entryCoverageVerified',False), result.get('requestedCount',0),
+            result.get('snapshotCount',0),result.get('widerSnapshotCount',0),
+            ','.join(r['symbol'] for r in result.get('entryRows',[])) or 'none'),flush=True)
 
     def start(self):
         if self.thread and self.thread.is_alive():
