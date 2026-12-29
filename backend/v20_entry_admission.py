@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from backend.v20_market_intelligence import EXCHANGES, fresh, stamp
 
-MAX_DISCOVERY_SLOTS = 3
+MAX_DISCOVERY_SLOTS = 10
 MAX_RADAR_AGE_SECONDS = 360
 MAX_RADAR_QUOTE_AGE_SECONDS = 420
 MAX_ENTRY_QUOTE_AGE_SECONDS = 120
@@ -49,11 +49,13 @@ def discoverable_symbols(snapshot, *, configured_symbols, excluded_symbols, enab
     updated = stamp(snapshot.get('updatedAt'))
     if updated.astimezone(NY).date() != now.astimezone(NY).date():
         return ()
-    rows = snapshot.get('rows')
+    # The execution shortlist is ranked after instrument filtering, independently
+    # of the advisory top ten. Never promote an advisory-only row.
+    rows = snapshot.get('entryRows') if snapshot.get('entryCoverageVerified') is True else None
     if not isinstance(rows,list):
         return ()
     admitted = []
-    for row in rows[:10]:
+    for row in rows[:MAX_DISCOVERY_SLOTS]:
         if not isinstance(row,dict):
             continue
         sym = row.get('symbol')
@@ -72,6 +74,30 @@ def discoverable_symbols(snapshot, *, configured_symbols, excluded_symbols, enab
         if len(admitted) >= MAX_DISCOVERY_SLOTS:
             break
     return tuple(admitted)
+
+
+def market_entry_batch(snapshot, *, configured_symbols, excluded_symbols, enabled, now=None):
+    """Return the single, sector-neutral shortlist and generation, or None.
+
+    Core symbols get no reserved slots. Empty/invalid coverage cannot silently
+    fall back to a core-only buy. Excluded core names remain excluded.
+    """
+    if not isinstance(snapshot, dict) or snapshot.get('entryCoverageVerified') is not True:
+        return None
+    now = now or datetime.now(timezone.utc)
+    if (not enabled or not configured_symbols or snapshot.get('session') != 'regular'
+            or snapshot.get('status') != 'ready'
+            or not fresh(snapshot.get('updatedAt'), now, MAX_RADAR_AGE_SECONDS)):
+        return None
+    if not isinstance(snapshot.get('entryRows'), list):
+        return None
+    symbols = discoverable_symbols(snapshot, configured_symbols=configured_symbols,
+        excluded_symbols=excluded_symbols, enabled=enabled, now=now)
+    # Any changed, stale or corrupt row invalidates the comparison instead of
+    # accidentally promoting the remaining subset (possibly core-only).
+    if len(symbols) != len(snapshot['entryRows']):
+        return None
+    return (snapshot['updatedAt'], symbols)
 
 
 def verify_discovery_asset(asset):
