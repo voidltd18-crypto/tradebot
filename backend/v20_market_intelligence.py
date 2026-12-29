@@ -70,7 +70,8 @@ def premarket_window(clock, now):
         return None
     opened = stamp(clock.get('next_open'))
     local = now.astimezone(NY)
-    if (opened is None or not fresh(clock.get('timestamp'), now, MAX_QUOTE_AGE)
+    if (opened is None or stamp(clock.get('timestamp')) is None
+            or not -2 <= (now-stamp(clock.get('timestamp'))).total_seconds() <= MAX_QUOTE_AGE
             or opened.astimezone(NY).date() != local.date()
             or local.hour < PREMARKET_OPEN_HOUR or now >= opened):
         return None
@@ -202,7 +203,7 @@ class MarketRadar:
         premarket = result.get('session') == 'premarket'
         if premarket:
             next_open = stamp(result.get('nextOpen'))
-            if next_open is None or now >= next_open or now.astimezone(NY).hour < PREMARKET_OPEN_HOUR:
+            if (next_open is not None and now >= next_open) or now.astimezone(NY).hour < PREMARKET_OPEN_HOUR:
                 result.update({'status':'waiting_regular','rows':[]})
                 return result
         rows = [r for r in result.get('rows', []) if fresh(r.get('quoteTimestamp'), now,
@@ -223,9 +224,19 @@ class MarketRadar:
                 errors.append(f'{label}: {type(e).__name__} ({getattr(e,"code", "unavailable")})')
                 return None
         clock = read('clock', self.broker+'/v2/clock')
+        # Capture time after receiving the broker's response: its timestamp can
+        # legitimately postdate the time just before making the request.
+        now = self.now()
         next_open = premarket_window(clock, now)
         premarket = next_open is not None
         if not premarket and (not isinstance(clock, dict) or clock.get('is_open') is not True):
+            local = now.astimezone(NY)
+            clock_open = stamp(clock.get('next_open')) if isinstance(clock,dict) else None
+            if (PREMARKET_OPEN_HOUR <= local.hour and (local.hour,local.minute) < (9,30)
+                    and (clock_open is None or clock_open.astimezone(NY).date() == local.date())):
+                return {'status':'premarket_unverified','session':'premarket','rows':[],
+                        'nextOpen':clock_open.isoformat() if clock_open else None,
+                        'errors':errors+['Pre-market clock not verified; no snapshot ranked']}
             return {'status':'market_closed' if isinstance(clock, dict) and clock.get('is_open') is False else 'unverified', 'rows':[], 'errors':errors}
         session = 'premarket' if premarket else 'regular'
         feed = 'delayed_sip' if premarket else 'iex'

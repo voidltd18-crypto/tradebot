@@ -89,6 +89,18 @@ class PremarketTests(unittest.TestCase):
         s=sample(OPEN-timedelta(seconds=30));s['dailyBar']={'t':'2026-12-29T05:00:00Z','v':100000,'vw':31.4,'h':32,'l':31}
         s['prevDailyBar']={'c':29.57,'v':4000000}
         self.assertIsNone(score_snapshot('IONQ',s,OPEN+timedelta(seconds=20)))
+    def test_clock_response_timestamp_is_checked_after_request(self):
+        current=[NOW]
+        def fetch(url,params):
+            if url.endswith('/clock'):
+                current[0]+=timedelta(seconds=1)
+                return {'is_open':False,'next_open':OPEN.isoformat(),'timestamp':current[0].isoformat()}
+            if url.endswith('/calendar'):
+                return []
+            raise AssertionError(url)
+        radar=MarketRadar('','',False,fetch,lambda:current[0]);radar.run_once()
+        self.assertEqual(radar.snapshot()['status'],'premarket_unverified')
+        self.assertIn('No verified previous trading session',radar.snapshot()['errors'])
     def test_nontrading_day_fails_closed(self):
         def fetch(url,params):
             self.assertTrue(url.endswith('/clock'))
