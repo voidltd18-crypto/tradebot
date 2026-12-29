@@ -279,12 +279,30 @@ def _resolved_external_flat_cycle(connect, broker, symbol, intent):
         if qty and status != "filled":
             return None, "partially_filled_terminal_order"
         detail = buy if cid==client_id else broker.get_order_by_client_id(cid)
-        if (str(detail.id)!=oid or detail.client_order_id!=cid
-                or detail.symbol!=symbol or _value(detail.side)!=side
-                or _value(detail.status)!=status
-                or Decimal(str(detail.filled_qty))!=qty
-                or detail.created_at!=ordered_at):
-            return None, "order_detail_disagrees"
+        # The SDK may normalise broker timestamps/values. If the typed
+        # detail disagrees with the history payload, fetch the raw detail
+        # endpoint and require exact broker-to-broker agreement instead of
+        # tolerating mismatches or rounding quantities.
+        checks = {"id":str(detail.id)==oid,"client_id":detail.client_order_id==cid,
+                  "symbol":detail.symbol==symbol,"side":_value(detail.side)==side,
+                  "status":_value(detail.status)==status,
+                  "filled_qty":Decimal(str(detail.filled_qty))==qty,
+                  "created_at":detail.created_at==ordered_at}
+        if qty:
+            listed_filled_at=datetime.fromisoformat(row["filled_at"])
+            checks["filled_at"]=detail.filled_at==listed_filled_at
+        if not all(checks.values()):
+            differences=",".join(k for k,v in checks.items() if not v)
+            raw=broker.get("/orders:by_client_order_id",data={"client_order_id":cid})
+            if (not isinstance(raw,dict) or raw.get("id")!=oid or raw.get("client_order_id")!=cid
+                    or raw.get("symbol")!=symbol or raw.get("side")!=side or raw.get("status")!=status
+                    or Decimal(str(raw.get("filled_qty")))!=qty
+                    or datetime.fromisoformat(raw["created_at"])!=ordered_at
+                    or (qty and datetime.fromisoformat(raw["filled_at"])!=listed_filled_at)):
+                return None, "order_detail_disagrees:"+differences
+            if cid==client_id and Decimal(str(raw.get("notional")))!=Decimal(notional):
+                return None, "original_raw_notional_mismatch"
+            print(f"STOCK INTENT RAW DETAIL MATCH | symbol={symbol} side={side} normalized_fields={differences}",flush=True)
         if cid==client_id:
             if oid!=str(buy.id) or side!="buy" or qty!=bought:
                 return None, "original_purchase_history_mismatch"
@@ -295,7 +313,7 @@ def _resolved_external_flat_cycle(connect, broker, symbol, intent):
             return None, "another_bot_order_in_history"
         if qty:
             filled_at=datetime.fromisoformat(row["filled_at"])
-            if detail.filled_at!=filled_at or filled_at<ordered_at:
+            if filled_at<ordered_at:
                 return None, "fill_completion_time_unverified"
             fills.append((filled_at,oid,side,qty))
             if cid!=client_id and side=="sell":

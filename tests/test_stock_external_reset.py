@@ -24,6 +24,7 @@ class ExternalResetTests(unittest.TestCase):
         self.history=[]
         self.details={}
         self.activities=[]
+        self.raw_details={}
         self.broker=SimpleNamespace(get_account=lambda:self.account,
             get_all_positions=lambda:self.positions,
             get_order_by_client_id=lambda cid:self.details[cid],
@@ -40,6 +41,8 @@ class ExternalResetTests(unittest.TestCase):
         return sqlite3.connect(self.path)
 
     def get(self,path,data):
+        if path=="/orders:by_client_order_id":
+            return self.raw_details.get(data["client_order_id"])
         if path=="/account/activities":
             return self.activities
         return self.open if data["status"]=="open" else self.history
@@ -100,6 +103,16 @@ class ExternalResetTests(unittest.TestCase):
 
     def test_rounded_flat_not_enough(self):
         self.history[-1]["filled_qty"]=self.details["manual-sell"].filled_qty="3.212100913"
+        self.assert_blocked()
+
+    def test_raw_detail_confirms_sdk_timestamp_normalization(self):
+        self.raw_details["external-buy"]=dict(self.history[1])
+        self.details["external-buy"].created_at+=timedelta(microseconds=1)
+        self.assertTrue(self.reserve())
+
+    def test_raw_detail_still_disagrees_on_quantity(self):
+        self.raw_details["external-buy"]=dict(self.history[1],filled_qty="2.807507122")
+        self.details["external-buy"].filled_qty="2.807507122"
         self.assert_blocked()
 
     def test_wrong_account(self):
