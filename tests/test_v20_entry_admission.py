@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 import os
 
 from backend.v20_entry_admission import (discoverable_symbols,verify_discovery_quote,
-    verify_no_daily_discovery_fill,verify_discovery_asset)
+    verify_no_daily_discovery_fill,verify_discovery_asset,market_entry_batch)
 from backend.stock_buy_risk import cap_stock_buy_notional, ROUND_TRIP_COST_ALLOWANCE
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -33,7 +33,7 @@ def row(symbol,name=None,**kw):
         'quoteTimestamp':NOW.isoformat(),**kw}
 
 def snapshot(*rows,**kw):
-    return {'status':'ready','updatedAt':NOW.isoformat(),'rows':list(rows),**kw}
+    return {'status':'ready','session':'regular','updatedAt':NOW.isoformat(),'rows':list(rows),'entryRows':list(rows),'entryCoverageVerified':True,**kw}
 
 def admitted(data,enabled=True,core=CORE):
     return discoverable_symbols(data,configured_symbols=core,excluded_symbols=CORE|{'MSFT','LCID'},enabled=enabled,now=NOW)
@@ -66,7 +66,7 @@ def make_scope(broker):
              TRADEBOT_STOCK_BUYS_PAUSED=False,TRADEBOT_TWO_STOCK_MODE=False,TRADEBOT_PERFORMANCE_UNIVERSE_MODE=True,
              TECH_GIANT_STOCK_ALLOWED=CORE,TECH_GIANT_STOCK_POOL=CORE|{'MSFT','ORCL'},POOL_SYMBOLS=CORE,
              BLOCKED_WEAK_TICKERS={'LCID'},os=os,SMART_PORTFOLIO=pool,
-             _v20_radar_snapshot=lambda:{'status':'ready','updatedAt':datetime.now(UTC).isoformat(), 'rows':[
+             _v20_radar_snapshot=lambda:{'status':'ready','updatedAt':datetime.now(UTC).isoformat(), 'entryCoverageVerified':True,'entryRows':[
                  {'symbol':'MP','name':'MP Materials Corp.','brokerFractionable':True,'feed':'iex','quoteTimestamp':datetime.now(UTC).isoformat()}]},
              trading_client=broker,stock_account=lambda br:account,can_buy_symbol=lambda s:(True,''),
              portfolio_quote_is_current=lambda _:True,smart_portfolio_available_cash=lambda a:Decimal('740'),
@@ -86,7 +86,7 @@ def make_scope(broker):
 class AdmissionTests(TestCase):
     def test_bounded_ranked_and_exclusions(self):
         data=snapshot(row('MSFT'),row('LCID'),row('QQQ','Invesco ETF'),row('BTC/USD'),row('MP'),row('USAR'),row('FANG'),row('LMT'),row('MP'))
-        self.assertEqual(admitted(data),('MP','USAR','FANG'))
+        self.assertEqual(admitted(data),('MP','USAR','FANG','LMT'))
     def test_leveraged_product_names_and_symbols_blocked(self):
         data=snapshot(row('SQQQ','ProShares UltraPro Short QQQ'),
                       row('SOXS','Generic Common Stock'),
@@ -105,6 +105,32 @@ class AdmissionTests(TestCase):
                        {**good,'updatedAt':(NOW+timedelta(seconds=1)).isoformat()},snapshot(row('MP',brokerFractionable=False)),
                        snapshot(row('MP',quoteTimestamp=(NOW-timedelta(minutes=8)).isoformat())),snapshot(row('MP',feed='unknown'))]:
             self.assertEqual(admitted(result),())
+    def test_unified_market_batch_has_no_core_reserved_slot_or_fallback(self):
+        rows = [row('MP'), row('AMD'), row('FANG')]
+        data = snapshot(*rows)
+        batch = market_entry_batch(data, configured_symbols={'AMD'}, excluded_symbols={'MSFT'}, enabled=True, now=NOW)
+        self.assertEqual(batch, (NOW.isoformat(), ('MP','AMD','FANG')))
+        for invalid in [None, {**data,'entryCoverageVerified':False},
+                        {**data,'entryRows':None}, {**data,'session':'premarket'},
+                        {**data,'entryRows':rows+[row('MSFT')]},
+                        {**data,'entryRows':[row('MP',quoteTimestamp=(NOW-timedelta(minutes=8)).isoformat()),row('AMD')]},
+                        {**data,'updatedAt':(NOW-timedelta(minutes=7)).isoformat()}]:
+            self.assertIsNone(market_entry_batch(invalid,configured_symbols={'AMD'},excluded_symbols={'MSFT'},enabled=True,now=NOW))
+        self.assertEqual(admitted({**data,'entryCoverageVerified':False}),())
+        self.assertEqual(admitted({**data,'entryRows':[]}),())
+    def test_automatic_buy_requires_current_complete_batch(self):
+        batch = (NOW.isoformat(), ('MP','AMD'))
+        env = dict(v22_market_entry_enabled=lambda:True,v22_current_entry_batch=lambda:batch)
+        isolated(MONOLITH,{'money_mode_buy'},env)
+        self.assertIn('unavailable', env['money_mode_buy']([{'symbol':'AMD'}]))
+        self.assertIn('incomplete', env['money_mode_buy']([{'symbol':'AMD'}],entry_batch=batch))
+        self.assertIn('changed', env['money_mode_buy']([{'symbol':'AMD'}],entry_batch=('old',('AMD',))))
+    def test_actual_order_boundary_rejects_changed_market_batch_even_for_core(self):
+        broker=FakeBroker(); env=make_scope(broker)
+        env['v22_current_entry_batch']=lambda:('new',('MP','AAPL'))
+        with self.assertRaisesRegex(ValueError,'comparison changed'):
+            env['market_buy_notional']('AAPL',50,scan=freeze_row('AAPL'),entry_batch=('old',('AAPL',)))
+        self.assertEqual(broker.orders,[])
     def test_quote_gate(self):
         verify_discovery_quote({'bid':41.45,'ask':41.46,'timestamp':NOW.isoformat()},NOW)
         for q in [{'bid':41,'ask':42,'timestamp':NOW.isoformat()}, {'bid':41,'ask':41,'timestamp':(NOW-timedelta(minutes=3)).isoformat()}, {'bid':0,'ask':41,'timestamp':NOW.isoformat()}]:
