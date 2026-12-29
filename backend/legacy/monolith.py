@@ -52,7 +52,7 @@ from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest, GetOr
 from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockLatestQuoteRequest, StockBarsRequest
-from alpaca.data.timeframe import TimeFrame
+from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.data.enums import DataFeed
 
 
@@ -1364,7 +1364,7 @@ def refresh_dashboard_pool_cash():
 
 
 def refresh_stock_health_market_data():
-    """One bounded data-only batch per completed 5-minute window; no order calls."""
+    """Bounded IEX minute batch and corroborating native 5-minute fallback."""
     global _stock_health_cache
     last_key, last_attempt = None, 0.0
     while True:
@@ -1405,8 +1405,36 @@ def refresh_stock_health_market_data():
             assessed = datetime.now(UTC)
             found = {symbol: technical_health(list(rows.get(symbol, [])),
                          list(rows.get("SPY", [])), assessed) for symbol in symbols}
+            missing = [symbol for symbol in symbols if not found[symbol].get("barAt")]
+            if missing:
+                # Obtain actual 5-minute aggregate candles from the same IEX
+                # feed, not imputed minutes or delayed SIP. Each required
+                # stock and SPY aggregate must match the observed minute data.
+                try:
+                    native_request = StockBarsRequest(
+                        symbol_or_symbols=sorted(set(missing + ["SPY"])),
+                        timeframe=TimeFrame(5, TimeFrameUnit.Minute),
+                        start=(now-timedelta(minutes=45)).replace(
+                            minute=((now-timedelta(minutes=45)).minute // 5)*5,
+                            second=0, microsecond=0),
+                        end=now, feed=DataFeed.IEX)
+                    native_response = data_client.get_stock_bars(native_request)
+                    native_rows = getattr(native_response, "data", {}) or {}
+                    for symbol in missing:
+                        found[symbol] = technical_health(list(rows.get(symbol, [])),
+                            list(rows.get("SPY", [])), assessed,
+                            native_bars=list(native_rows.get(symbol, [])),
+                            native_benchmark=list(native_rows.get("SPY", [])))
+                except Exception as exc:
+                    print(f"STOCK HEALTH NATIVE DATA WAIT | {type(exc).__name__}", flush=True)
             with _STATUS_LOCK:
                 _stock_health_cache = found
+            for symbol, result in found.items():
+                if symbol in missing:
+                    print("STOCK HEALTH DATA COVERAGE | symbol=%s source=%s status=%s stock_windows_missing=%s benchmark_windows_missing=%s reason=%s" %
+                        (symbol, result.get("source", "unverified"), result["state"],
+                         result.get("missingStockWindows", []), result.get("missingBenchmarkWindows", []),
+                         result.get("reason", "")), flush=True)
             if all(h.get("barAt") for h in found.values()):
                 last_key = key
             print("STOCK HEALTH ASSESSMENT | " + " ".join(

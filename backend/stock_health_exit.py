@@ -1,7 +1,9 @@
 """Conservative technical deterioration signal for bot-owned stock exits.
 
 No broker or database calls. All signals require verified completed regular-
-session bars, a benchmark and fresh quotes. No claim to predict recovery.
+session bars, a benchmark and fresh quotes. Sparse minute observations may
+only be used when independently corroborated by genuine native 5-minute
+aggregates for every required window. No claim to predict recovery.
 """
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_FLOOR, InvalidOperation
@@ -59,8 +61,12 @@ def fresh_quote(quote, now):
     return bid, ask
 
 
-def _complete_windows(bars, now):
-    """Require all five distinct, valid minutes per block, no filled gaps."""
+def _complete_windows(bars, now, *, sparse=False):
+    """Aggregate valid observed minutes; normal path requires all five.
+
+    The sparse path is never an independent health signal: the caller must
+    match every aggregate against a native five-minute candle.
+    """
     if not isinstance(bars, (tuple, list)):
         return {}
     minute_rows = {}
@@ -68,6 +74,8 @@ def _complete_windows(bars, now):
     for bar in bars:
         stamp = _stamp(_get(bar, "timestamp"))
         if not stamp or stamp.second or stamp.microsecond:
+            if sparse:
+                return {}
             continue
         local = stamp.astimezone(NY)
         if local.date() != session_date or not (9 * 60 + 30 <= local.hour * 60 + local.minute < 16 * 60):
@@ -76,19 +84,26 @@ def _complete_windows(bars, now):
             continue
         values = tuple(_number(_get(bar, key)) for key in ("open", "high", "low", "close", "volume"))
         if any(value is None for value in values):
+            if sparse:
+                return {}
             continue
         o, h, l, c, v = values
         if not l <= min(o, c) <= max(o, c) <= h:
+            if sparse:
+                return {}
             continue
         if stamp in minute_rows and minute_rows[stamp] != values:
             return {}
         minute_rows[stamp] = values
     windows = {}
-    for stamp in sorted(minute_rows):
-        if stamp.minute % 5:
-            continue
+    starts = sorted({stamp.replace(minute=stamp.minute - stamp.minute % 5) for stamp in minute_rows})
+    for stamp in starts:
         rows = [minute_rows.get(stamp + timedelta(minutes=i)) for i in range(5)]
-        if any(row is None for row in rows):
+        if sparse:
+            rows = [row for row in rows if row is not None]
+            if not rows or stamp + timedelta(minutes=5, seconds=15) > now:
+                continue
+        elif any(row is None for row in rows):
             continue
         windows[stamp] = {"open": rows[0][0], "high": max(row[1] for row in rows),
                           "low": min(row[2] for row in rows), "close": rows[-1][3],
@@ -96,18 +111,66 @@ def _complete_windows(bars, now):
     return windows
 
 
-def technical_health(bars, benchmark, now=None):
+def _native_windows(bars, now):
+    """Validate provider-native 5-minute candles; reject malformed duplicates."""
+    if not isinstance(bars, (tuple, list)):
+        return {}
+    windows = {}
+    for bar in bars:
+        stamp = _stamp(_get(bar, "timestamp"))
+        if not stamp or stamp.second or stamp.microsecond or stamp.minute % 5:
+            return {}
+        local = stamp.astimezone(NY)
+        if local.date() != now.astimezone(NY).date() or not (570 <= local.hour*60 + local.minute < 960):
+            continue
+        if stamp + timedelta(minutes=5, seconds=15) > now:
+            continue
+        values = tuple(_number(_get(bar, k)) for k in ("open","high","low","close","volume"))
+        if any(v is None for v in values):
+            return {}
+        o,h,l,c,v = values
+        if not l <= min(o,c) <= max(o,c) <= h:
+            return {}
+        row = dict(zip(("open","high","low","close","volume"), values))
+        if stamp in windows and windows[stamp] != row:
+            return {}
+        windows[stamp] = row
+    return windows
+
+
+def _corroborated_native(minutes, native, keys, now):
+    # Native bars may span minutes without eligible trades. Match each full
+    # provider aggregate against the actual observed minute OHLCV, not a
+    # synthetic forward-fill. Missing entire windows or any disagreement fail.
+    observed = _complete_windows(minutes, now, sparse=True)
+    provider = _native_windows(native, now)
+    if any(k not in observed or k not in provider or observed[k] != provider[k] for k in keys):
+        return {}
+    return provider
+
+
+def technical_health(bars, benchmark, now=None, *, native_bars=None, native_benchmark=None):
     now = now or datetime.now(UTC)
     result = {"state": "UNVERIFIED", "reason": "Waiting for seven complete five-minute stock and benchmark windows.",
               "confirmed": False, "barAt": None, "support": None, "close": None, "signals": []}
     stock, market = _complete_windows(bars, now), _complete_windows(benchmark, now)
-    # Anchor to the latest eligible completed window; never retreat to older
-    # conveniently matching history if the newest window is missing.
+    # Anchor to latest completed window; never retreat to older data.
     latest = (now - timedelta(seconds=15)).replace(second=0, microsecond=0)
     latest = latest.replace(minute=latest.minute - latest.minute % 5) - timedelta(minutes=5)
     keys = [latest - timedelta(minutes=5 * i) for i in reversed(range(HEALTH_WINDOWS))]
-    if any(key not in stock or key not in market for key in keys):
-        return result
+    missing_stock = [k.isoformat() for k in keys if k not in stock]
+    missing_benchmark = [k.isoformat() for k in keys if k not in market]
+    source = "complete_minute_windows"
+    if missing_stock or missing_benchmark:
+        result.update({"missingStockWindows": missing_stock, "missingBenchmarkWindows": missing_benchmark})
+        if native_bars is None or native_benchmark is None:
+            return result
+        stock = _corroborated_native(bars, native_bars, keys, now)
+        market = _corroborated_native(benchmark, native_benchmark, keys, now)
+        if not stock or not market:
+            result["reason"] = "Native five-minute candles unavailable or do not match the observed minute data."
+            return result
+        source = "corroborated_native_5min"
     if not 0 <= (now - (latest + timedelta(minutes=5))).total_seconds() <= HEALTH_BAR_MAX_AGE:
         return result
     s = [stock[k] for k in keys]
@@ -129,7 +192,8 @@ def technical_health(bars, benchmark, now=None):
     confirmed = trend and weakness and selling_volume
     return {"state": "DETERIORATION CONFIRMED" if confirmed else "WEAKENING" if signals else "NO CONFIRMED DETERIORATION",
             "reason": "; ".join(signals) if signals else "No sustained technical breakdown detected.",
-            "confirmed": confirmed, "barAt": (latest + timedelta(minutes=5)).isoformat(),
+            "confirmed": confirmed, "source": source, "missingStockWindows": missing_stock,
+            "missingBenchmarkWindows": missing_benchmark, "barAt": (latest + timedelta(minutes=5)).isoformat(),
             "support": support, "close": s[-1]["close"], "signals": signals,
             "firstCheckAt": keys[-2].isoformat()}
 
