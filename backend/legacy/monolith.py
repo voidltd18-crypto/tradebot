@@ -2294,6 +2294,32 @@ if "ORCL" in TECH_GIANT_STOCK_ALLOWED:
     TECH_GIANT_STOCK_ALLOWED = (TECH_GIANT_STOCK_ALLOWED - {"ORCL"}) | {"SPCX"}
 
 
+def v22_market_scope():
+    pool = globals().get("SMART_PORTFOLIO")
+    core = set(pool.symbols) & set(TECH_GIANT_STOCK_ALLOWED) if pool is not None else set()
+    excluded = (set(POOL_SYMBOLS) | set(TECH_GIANT_STOCK_POOL)) - core
+    return core, excluded | set(globals().get("BLOCKED_WEAK_TICKERS", ()))
+
+
+def v22_market_entry_enabled():
+    return (globals().get("SMART_PORTFOLIO") is not None
+            and not (TRADEBOT_TWO_STOCK_MODE and not TRADEBOT_PERFORMANCE_UNIVERSE_MODE)
+            and os.getenv("TRADEBOT_V20_RADAR_AUTO_ENTRY_ENABLED", "true").lower() in ("1", "true", "yes", "on"))
+
+
+def v22_current_entry_batch():
+    """Capture one verified, common shortlist, not a core/discovery fallback."""
+    from backend.v20_entry_admission import market_entry_batch
+    radar = globals().get("_v20_radar_snapshot")
+    if not callable(radar) or not v22_market_entry_enabled():
+        return None
+    try:
+        core, excluded = v22_market_scope()
+        return market_entry_batch(radar(), configured_symbols=core, excluded_symbols=excluded, enabled=True)
+    except Exception:
+        return None
+
+
 def v20_entry_symbols():
     """Cache-only admission; the radar cannot change configured pool settings."""
     from backend.v20_entry_admission import discoverable_symbols
@@ -2425,8 +2451,10 @@ def smart_portfolio_available_cash(account):
     return protected_pool_cash(account, reserve, max(CASH_BUFFER, FULL_BUY_CASH_BUFFER))
 
 
-def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", scan: Optional[Dict[str, Any]] = None, *, entry_score=None, entry_confidence=None):
+def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", scan: Optional[Dict[str, Any]] = None, *, entry_score=None, entry_confidence=None, entry_batch=None):
     pool = globals().get("SMART_PORTFOLIO")
+    if entry_batch is not None and (v22_current_entry_batch() != entry_batch or symbol not in entry_batch[1]):
+        raise ValueError("BUY BLOCKED | wider-market comparison changed")
     if TRADEBOT_STOCK_BUYS_PAUSED:
         raise ValueError("BUY BLOCKED | stock buys paused pending two-stock validation")
     if not two_stock_buy_allowed(symbol):
@@ -2488,6 +2516,8 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
         try:
             if globals().get("SMART_PORTFOLIO") != pool:
                 return False
+            if entry_batch is not None and v22_current_entry_batch() != entry_batch:
+                return False
             if dynamic_entry and symbol not in v20_entry_symbols():
                 return False
             current = stock_account(trading_client)
@@ -2520,6 +2550,8 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
             if symbol not in v20_entry_symbols() or globals().get("SMART_PORTFOLIO") != pool:
                 raise ValueError("BUY BLOCKED | V20 admission changed before submission")
             verify_discovery_quote(checked_quote)
+        if entry_batch is not None and v22_current_entry_batch() != entry_batch:
+            raise ValueError("BUY BLOCKED | wider-market comparison changed before submission")
         if pool is not None and globals().get("SMART_PORTFOLIO") != pool:
             raise ValueError("BUY BLOCKED | allocation settings changed before submission")
         if not bot_enabled or emergency_stop or emergency_latched(db_connect):
@@ -6652,8 +6684,13 @@ def api_v16_portfolio_status(request: Request):
     payload["latestScanCount"] = len(latest_scans)
     return payload
 
-def money_mode_buy(scans, manual=False):
+def money_mode_buy(scans, manual=False, entry_batch=None):
     pool = globals().get("SMART_PORTFOLIO")
+    if not manual and v22_market_entry_enabled():
+        if entry_batch is None or entry_batch != v22_current_entry_batch():
+            return "BUY BLOCKED | wider-market comparison unavailable or changed"
+        if {row.get("symbol") for row in scans} != set(entry_batch[1]):
+            return "BUY BLOCKED | wider-market candidate scan incomplete"
     if pool is not None and not AI_PORTFOLIO_MANAGER_ENABLED:
         return "BUY BLOCKED | Smart Portfolio requires the existing gated planner"
     if TRADEBOT_V2_ENABLED and not PAPER and not TRADEBOT_V2_LIVE_ENABLED:
@@ -6790,7 +6827,8 @@ def money_mode_buy(scans, manual=False):
         reason = f"{'MANUAL' if manual else 'AUTO'} V16 PORTFOLIO #{allocation.get('rank', bought + 1)} {label} BUY"
         try:
             notional = market_buy_notional(symbol, notional, reason=reason, scan=c,
-                                          entry_score=allocation.get("portfolioScore"), entry_confidence=confidence)
+                                          entry_score=allocation.get("portfolioScore"), entry_confidence=confidence,
+                                          entry_batch=entry_batch)
             v174_final_gate_last_event.clear()
             v174_final_gate_last_event.update({
                 "type": "BUY_SENT",
@@ -12344,16 +12382,20 @@ def run_bot_loop():
                 scans = []
                 scan_started_at = datetime.now(UTC)
                 scan_decisions = {}
-                preferred_scan_symbol = _first_dibs_symbol()
-                # Preserve the configured core scan and prepend a bounded, fresh
-                # V20 discovery set. All symbols run the same live gate pipeline.
-                scan_order = sorted(
-                    TECH_GIANT_STOCK_ALLOWED,
-                    key=lambda sym: (0 if preferred_scan_symbol and sym == preferred_scan_symbol else 1, sym),
-                )
-                discovery_scan = v20_entry_symbols()
-                scan_order = list(discovery_scan) + [sym for sym in scan_order if sym not in discovery_scan]
-                print("V20 LIVE ENTRY SCAN | discovery=%s core=%s total=%s" % (",".join(discovery_scan) or "none", len(TECH_GIANT_STOCK_ALLOWED), len(scan_order)), flush=True)
+                # Same initial radar ranking for every stock, without reserved
+                # tech slots. An unverified radar waits; position exits continue.
+                entry_batch = None
+                if v22_market_entry_enabled():
+                    entry_batch = v22_current_entry_batch()
+                    scan_order = list(entry_batch[1]) if entry_batch is not None else []
+                    core, _ = v22_market_scope()
+                    print("V22 LIVE ENTRY SCAN | verified=%s core=%s wider=%s total=%s symbols=%s" %
+                          (entry_batch is not None, sum(sym in core for sym in scan_order),
+                           sum(sym not in core for sym in scan_order), len(scan_order),
+                           ",".join(scan_order) or "none"), flush=True)
+                else:
+                    # Explicit radar-disabled legacy mode retains the configured pool.
+                    scan_order = sorted(TECH_GIANT_STOCK_ALLOWED)
                 for symbol in scan_order:
                     try:
                         scan = compute_scan(symbol)
@@ -12393,7 +12435,7 @@ def run_bot_loop():
                         if rr:
                             print(rr)
                     if not manual_override:
-                        result = money_mode_buy(scans, manual=False)
+                        result = money_mode_buy(scans, manual=False, entry_batch=entry_batch)
                         if result:
                             print(result)
                 phase_started = pool_cycle_phase("live_entry_decisions", phase_started)
