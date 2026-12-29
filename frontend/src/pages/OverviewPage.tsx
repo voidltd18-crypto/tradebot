@@ -24,22 +24,25 @@ type StockScan = {
 
 function MarketRadar({ radar }: { radar?: any }) {
   if (!radar) return null;
-  const rows = Array.isArray(radar.rows) ? radar.rows : [];
   const premarket = radar.session === "premarket";
+  const liveShortlist = !premarket && radar.automaticEntryEnabled && Array.isArray(radar.entryRows);
+  const rows = liveShortlist ? radar.entryRows : Array.isArray(radar.rows) ? radar.rows : [];
+
   const waitingRegular = radar.status === "waiting_regular";
   const delayMins = Number(radar.dataDelaySeconds || 0) / 60;
   const feedLabel = radar.feed === "delayed_sip" ? "SIP · 15 min delayed" : radar.feed === "iex" ? "IEX · limited exchange coverage" : "Awaiting market data";
   const openTime = radar.nextOpen ? new Date(radar.nextOpen).toLocaleTimeString("en-GB", {timeZone:"Europe/London",hour:"2-digit",minute:"2-digit"}) + " UK" : "market open";
-  return <Card title="V20 · Market Intelligence" wide className="decision-card">
+  return <Card title="Market Intelligence · Wider Market" wide className="decision-card">
     {premarket ? <p><b style={{color:"#fbbf24"}}>{waitingRegular ? "MARKET OPEN — RECHECKING" : "PRE-MARKET WATCHLIST"}</b> · {waitingRegular ? "Waiting for fresh regular-session data." : "Scanning early. No pre-market buy orders. Rechecked after " + openTime + "."}</p> :
-      <p className="muted">{radar.automaticEntryEnabled ? "Market-wide discovery feeds the existing automatic entry gates. Shortlisting alone never submits an order." : "Market-wide research shortlist. Automatic discovery entries are not enabled."}</p>}
+      <p className="muted">{radar.automaticEntryEnabled ? "Core and wider-market stocks compete for the same ten shortlist places. Shortlisting alone never submits an order." : "Market-wide research shortlist. Automatic discovery entries are not enabled."}</p>}
+    {liveShortlist && <p><b style={{color:radar.entryComparisonReady ? "#22c55e" : "#fbbf24"}}>{radar.entryComparisonReady ? "WIDER-MARKET COMPARISON READY" : "WAITING FOR VERIFIED WIDER-MARKET DATA"}</b> · {radar.entryScanSymbols?.length ?? 0} eligible shortlist names · {radar.widerSnapshotCount ?? 0} wider-market snapshots returned. No core-only fallback.</p>}
     {premarket && delayMins > 0 && !waitingRegular && <p className="muted">Prices and quotes are 15 minutes delayed; not live executable prices. The pre-market rank uses the latest observed minute's activity, not full-session volume or profit probability.</p>}
     <p className="muted">{radar.updatedAt ? new Date(radar.updatedAt).toLocaleTimeString("en-GB", {timeZone:"Europe/London"}) + " UK · " : ""}{String(radar.status || "waiting").replaceAll("_", " ")} · {radar.snapshotCount ?? 0}/{radar.requestedCount ?? 0} snapshots returned this scan · {radar.universeSize ?? 0} assets in rotating inventory · {feedLabel}</p>
     {Array.isArray(radar.errors) && radar.errors.length > 0 && <p className="muted">Data limitations: {radar.errors.join("; ")}</p>}
     {rows.length ? <div className="table-wrap"><table className="compact-table">
       <thead><tr><th>Stock</th><th>Price</th><th>{premarket ? "Pre-market change" : "Today"}</th><th>{premarket ? "Pre-market rank" : "Rank score"}</th><th>Why shortlisted / related news</th></tr></thead>
       <tbody>{rows.map((r:any) => <tr key={r.symbol}><td><b>{r.symbol}</b><br/><small>{r.name}</small><br/><small>{premarket ? "Watch · recheck at open" : r.entryStatus === "ENTRY_EVALUATION" ? "Entry evaluation" : "Research only"}</small></td><td>${Number(r.price).toFixed(2)}</td><td>{Number(r.changePct).toFixed(2)}%</td><td>{r.score}</td><td>{r.reason}<br/><small>Quote: {new Date(r.quoteTimestamp).toLocaleTimeString("en-GB", {timeZone:"Europe/London"})} UK</small>{r.news?.map((n:any,i:number) => <div key={i}><small>{n.source}: {n.headline}</small></div>)}</td></tr>)}</tbody>
-    </table></div> : <p className="muted">{premarket ? waitingRegular ? "Opening recheck in progress." : "No verified pre-market candidates yet. Data may be sparse or delayed." : "No current qualifying research candidates. Waiting for fresh market data."}</p>}
+    </table></div> : <p className="muted">{premarket ? waitingRegular ? "Opening recheck in progress." : "No verified pre-market candidates yet. Data may be sparse or delayed." : liveShortlist ? "No current entry candidates. Existing positions continue to be managed." : "No current qualifying research candidates. Waiting for fresh market data."}</p>}
   </Card>;
 }
 
@@ -230,7 +233,7 @@ export function OverviewPage({ data, banking, message, positions, portfolioView,
     </section>
 
     <MarketRadar radar={data?.marketIntelligenceV20} />
-    <EntryGateDiagnostics symbols={data?.approvedStockSymbols || []} scan={data?.stockScan} marketOpen={market?.isOpen === true && !market?.fallbackActive} />
+    <EntryGateDiagnostics symbols={data?.marketIntelligenceV20?.automaticEntryEnabled ? (data?.stockScan?.rows?.map((r: ScanDecision) => r.symbol) || []) : (data?.approvedStockSymbols || [])} scan={data?.stockScan} marketOpen={market?.isOpen === true && !market?.fallbackActive} />
     <section className="grid two dashboard-detail-grid">
       <Card title="AI Brain" className="decision-card"><div className="ai-grid"><div><div className="ai-status-line"><span>Market view</span><b>{marketRegime}</b></div><div className="ai-status-line"><span>Risk</span><b>{riskLabel}</b></div><div className="ai-status-line"><span>Current action</span><b>{currentAction}</b></div><div className="ai-status-line"><span>Open positions</span><b>{stockCount}/{maxPositions}</b></div></div><div><Meter value={aiConfidence} label="AI confidence"/><Meter value={botHealth} label="System health"/></div></div></Card>
       <Card title="Best Current Opportunity" className="decision-card">{bestCandidate?.symbol ? <><p className="eyebrow">Top-ranked candidate</p><h3 className="decision-symbol">{bestCandidate.symbol}</h3><div className="summary"><div><span>Confidence</span><b>{aiConfidence.toFixed(0)}%</b></div><div><span>Price</span><b>{bestCandidate?.price ? usd(bestCandidate.price) : "—"}</b></div><div><span>Movement</span><b className={tone(bestCandidate?.changePct || bestCandidate?.gap_pct)}>{pct(bestCandidate?.changePct ?? bestCandidate?.gap_pct ?? 0)}</b></div></div><ul className="reason-list">{aiReasons.length ? aiReasons.map((reason) => <li key={reason}>{reason}</li>) : <li>Waiting for the live scanner to provide detailed evidence.</li>}</ul></> : <p className="muted">No ranked opportunity is available yet. The card will populate when the scanner produces candidates.</p>}</Card>
