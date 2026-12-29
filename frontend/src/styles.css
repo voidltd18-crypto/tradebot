@@ -417,3 +417,22 @@
 .replay-modal .trade-replay-stats b{overflow-wrap:anywhere}.replay-snapshot-note{font-size:.78rem;margin:6px 0 10px}
 .replay-modal .clear-replay-chart{height:clamp(270px,39vh,430px)}
 @media(max-width:620px){.trade-exit-top{grid-template-columns:1fr;gap:8px}.trade-exit-detail-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.trade-exit-detail-grid>div:last-child{grid-column:1/-1}.replay-modal .trade-replay-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.replay-modal{padding:14px}.trade-exit-summary{padding:12px}}
+
+/* Personal equity milestone: display-only, separate from execution settings. */
+.recovery-goal-card{border-color:rgba(45,212,191,.28);background:linear-gradient(135deg,#112739,#0d182b 70%)}
+.recovery-goal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.recovery-goal-head h2{margin:0 0 5px}.recovery-goal-head p{margin:0;font-size:.86rem}
+.recovery-goal-values{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:17px 0 14px}
+.recovery-goal-values>div{min-width:0;padding:12px;background:rgba(7,15,29,.55);border:1px solid rgba(148,163,184,.17);border-radius:12px}
+.recovery-goal-values span{display:block;color:#a5b4cc;font-size:.79rem;margin-bottom:5px}
+.recovery-goal-values strong{display:block;font-size:clamp(1.15rem,2vw,1.65rem);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.recovery-goal-progress-label{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 8px;font-size:.88rem}
+.recovery-goal-progress-label b{color:#5eead4;font-variant-numeric:tabular-nums}
+.recovery-goal-track{height:12px;border-radius:999px;background:#27354a;overflow:hidden}
+.recovery-goal-track>div{height:100%;background:linear-gradient(90deg,#0d9488,#34d399);border-radius:999px;transition:width .25s ease}
+.recovery-goal-note{font-size:.78rem;line-height:1.55;margin:10px 0 6px}
+.recovery-goal-form{margin:12px 0}.recovery-goal-form label{display:block;margin-bottom:6px;color:#cbd5e1}
+.recovery-goal-input-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.recovery-goal-input-row input{min-width:0;width:min(180px,100%)}
+@media(max-width:850px){.recovery-goal-values{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(prefers-reduced-motion:reduce){.recovery-goal-track>div{transition:none}}

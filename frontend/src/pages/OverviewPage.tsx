@@ -1,5 +1,6 @@
 import { SmartRebuyPanel } from "../components/SmartRebuyPanel";
 import { Card } from "../components/Card";
+import { RecoveryGoalCard } from "../components/RecoveryGoalCard";
 import { useState } from "react";
 
 type ScanDecision = {
@@ -139,6 +140,8 @@ export function OverviewPage({ data, banking, message, positions, portfolioView,
         <span><strong>{exportBusy ? "BUILDING FULL BOT REPORT..." : "EXPORT FULL BOT REPORT PDF"}</strong><small>Everything included · V17.9 · V18 · V18.1 · all AI systems</small></span>
       </button>
     </section>
+
+    <RecoveryGoalCard portfolioView={portfolioView} />
 
     <Card title="Stock Trial Progress" wide>
       {stockTrial ? <>
