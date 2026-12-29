@@ -8,6 +8,8 @@ from uuid import uuid4
 
 from backend.stock_broker_state import open_stock_orders
 
+_TERMINAL_ORDER_STATUSES = {"filled", "canceled", "expired", "rejected"}
+
 
 def init_stock_ownership(conn):
     from backend.stock_exit_reservation import init_exit_schema
@@ -129,6 +131,142 @@ def _resolved_buy(broker, symbol, intent):
                        "fills": list(fills.items())}, default=str)
 
 
+def _resolved_closed_bot_cycle(connect, broker, symbol, intent):
+    """Alternative flat-only proof from independent broker order records.
+
+    An already-accounted bot exit can close the lifecycle even if the activity
+    feed cannot reconstruct its exact chronological sequence. Never grant
+    ownership or release an open/ambiguous order using this proof.
+    """
+    account_id, client_id, notional, created = intent
+    if not _flat_and_clear(broker, symbol, account_id):
+        return None, "not_flat_or_open_order"
+    buy = broker.get_order_by_client_id(client_id)
+    try:
+        start = datetime.fromisoformat(created)
+        buy_status = _value(buy.status)
+        bought = Decimal(str(buy.filled_qty))
+        if (not buy.id or buy.client_order_id != client_id or buy.symbol != symbol
+                or _value(buy.side) != "buy" or buy_status not in _TERMINAL_ORDER_STATUSES
+                or buy.created_at < start or Decimal(str(buy.notional)) != Decimal(notional)
+                or not bought.is_finite() or bought <= 0):
+            return None, "purchase_identity_or_terminal_quantity_unverified"
+    except (AttributeError, TypeError, ValueError, ArithmeticError):
+        return None, "purchase_record_malformed"
+    with closing(connect()) as conn:
+        exits = conn.execute("""SELECT client_id,account_id,symbol,starting_qty,qty,created,
+            broker_id,filled,terminal_status FROM stock_exit_intents WHERE buy_id=? ORDER BY created""",
+            (client_id,)).fetchall()
+    if not exits or len(exits) > 100:
+        return None, "exit_ledger_missing_or_truncated"
+    expected = {str(buy.id): (client_id, "buy", buy_status, bought)}
+    remaining = bought
+    for exit_id, acct, sym, starting, requested, at, broker_id, recorded, status in exits:
+        if acct != account_id or sym != symbol:
+            return None, "exit_account_or_symbol_mismatch"
+        if status == "not_submitted" and not broker_id and recorded == "0":
+            continue
+        if status not in _TERMINAL_ORDER_STATUSES or not broker_id or recorded is None:
+            return None, "exit_not_terminal_in_ledger"
+        try:
+            filled = Decimal(recorded)
+            requested_qty = Decimal(requested)
+            if (not filled.is_finite() or not requested_qty.is_finite() or
+                    Decimal(starting) != remaining or not 0 <= filled <= requested_qty <= remaining
+                    or (status == "filled" and filled != requested_qty)
+                    or datetime.fromisoformat(at) < start):
+                return None, "exit_ledger_quantity_or_sequence_mismatch"
+            sell = broker.get_order_by_client_id(exit_id)
+            if (str(sell.id) != str(broker_id) or not sell.id or sell.client_order_id != exit_id
+                    or sell.symbol != symbol or _value(sell.side) != "sell"
+                    or _value(sell.status) != status or Decimal(str(sell.qty)) != requested_qty
+                    or Decimal(str(sell.filled_qty)) != filled
+                    or sell.created_at < datetime.fromisoformat(at)
+                    or str(sell.id) in expected):
+                return None, "exit_broker_record_mismatch"
+        except (AttributeError, TypeError, ValueError, ArithmeticError):
+            return None, "exit_record_malformed"
+        expected[str(sell.id)] = (exit_id, "sell", status, filled)
+        remaining -= filled
+    if remaining != 0:
+        return None, "terminal_bot_exits_do_not_close_exact_quantity"
+    # Query *all* orders for this symbol since reservation, not only the
+    # client IDs in our ledger. Refuse missing/truncated or additional fills.
+    orders = broker.get("/orders", data={"status": "all", "symbols": symbol,
+        "after": created, "direction": "asc", "limit": 500})
+    if not isinstance(orders, list) or not orders or len(orders) >= 500:
+        return None, "order_history_unavailable_or_truncated"
+    observed = {}
+    for row in orders:
+        try:
+            oid = row["id"]
+            qty = Decimal(str(row["filled_qty"]))
+            status = row["status"]
+            side = row["side"]
+            if (not oid or row["symbol"] != symbol or not row["client_order_id"]
+                    or status not in _TERMINAL_ORDER_STATUSES or side not in ("buy", "sell")
+                    or not qty.is_finite() or qty < 0 or not row.get("created_at")
+                    or datetime.fromisoformat(row["created_at"]) < start
+                    or (status == "filled" and qty == 0)):
+                return None, "order_history_malformed_or_nonterminal"
+            sig = (row["client_order_id"], side, status, qty)
+            if oid in observed:
+                return None, "order_history_duplicate_identifier"
+            observed[oid] = sig
+            if oid in expected and sig != expected[oid]:
+                return None, "order_history_detail_disagrees"
+            if oid not in expected and qty != 0:
+                return None, "unrelated_filled_order_in_history"
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+            return None, "order_history_malformed"
+    if not set(expected) <= set(observed) or not _flat_and_clear(broker, symbol, account_id):
+        return None, "missing_order_or_position_changed"
+    return json.dumps({"method":"terminal_bot_buy_and_exit_order_history",
+        "status":buy_status,"orderId":str(buy.id),"filledQty":str(bought),
+        "terminalOrders":[(k,*v[:3],str(v[3])) for k,v in expected.items()]},default=str), "verified"
+
+
+def _flat_resolution(connect, broker, symbol, intent):
+    """Use the original activity proof first; only then try independently
+    verified, previously reconciled automated exit records."""
+    try:
+        proof = _resolved_buy(broker, symbol, intent)
+        if proof:
+            return proof
+    except Exception as exc:
+        # Do not silently treat a broker timeout as a resolved intent.
+        print(f"STOCK INTENT ACTIVITY CHECK | symbol={symbol} status=unverified type={type(exc).__name__}",flush=True)
+    try:
+        proof, reason = _resolved_closed_bot_cycle(connect, broker, symbol, intent)
+        if not proof:
+            print(f"STOCK INTENT RECONCILIATION | symbol={symbol} status=blocked reason={reason}",flush=True)
+        return proof
+    except Exception as exc:
+        print(f"STOCK INTENT RECONCILIATION | symbol={symbol} status=blocked reason=broker_or_ledger_error type={type(exc).__name__}",flush=True)
+        return None
+
+
+def abort_unsubmitted_purchase(connect, client_id):
+    """Release only this invocation's positively known unsubmitted reservation.
+
+    Never invoke once submit_order has been called, even if its response failed.
+    """
+    with closing(connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("""SELECT symbol,account_id,client_order_id,notional,created_at
+                              FROM stock_ownership_intents WHERE client_order_id=?""",(client_id,)).fetchone()
+        if row is None:
+            return False
+        symbol, acct, cid, amount, created = row
+        conn.execute("INSERT INTO stock_ownership_resolutions VALUES (?,?,?,?,?,?,?)",
+            (cid,symbol,acct,amount,created,datetime.now(timezone.utc).isoformat(),
+             json.dumps({"method":"never_submitted","status":"not_submitted"})))
+        deleted = conn.execute("DELETE FROM stock_ownership_intents WHERE client_order_id=?",(cid,)).rowcount
+    if deleted:
+        print(f"STOCK INTENT RECONCILED | symbol={symbol} method=never_submitted",flush=True)
+    return deleted == 1
+
+
 def reserve_stock_purchase(connect, broker, symbol, notional, account_id, *, check_capacity=None, allow_verified_holdings=False):
     """Commit a unique client ID before submission and archive resolved intents."""
     if allow_verified_holdings and check_capacity is None:
@@ -152,7 +290,7 @@ def reserve_stock_purchase(connect, broker, symbol, notional, account_id, *, che
                     continue
             if not _flat_and_clear(broker, other_symbol, account_id):
                 raise ValueError("BUY BLOCKED | another stock intent occupies the slot or is unverified")
-            proof = _resolved_buy(broker, other_symbol, prior)
+            proof = _flat_resolution(connect, broker, other_symbol, prior)
             if not proof or not _flat_and_clear(broker, other_symbol, account_id):
                 raise ValueError("BUY BLOCKED | another stock intent is unresolved")
             resolved.append((other_symbol, prior, proof))
@@ -162,7 +300,7 @@ def reserve_stock_purchase(connect, broker, symbol, notional, account_id, *, che
     if intent is not None:
         if intent[0] == str(account_id):
             try:
-                evidence = _resolved_buy(broker, symbol, intent)
+                evidence = _flat_resolution(connect, broker, symbol, intent)
             except Exception as exc:
                 raise ValueError("BUY BLOCKED | previous stock intent could not be verified") from exc
         if evidence is None or not _flat_and_clear(broker, symbol, account_id):
@@ -194,6 +332,11 @@ def reserve_stock_purchase(connect, broker, symbol, notional, account_id, *, che
             conn.execute("DELETE FROM stock_ownership_intents WHERE symbol = ?", (symbol,))
         conn.execute("INSERT INTO stock_ownership_intents VALUES (?, ?, ?, ?, ?)",
                      (symbol, str(account_id), client_id, str(notional), created))
+    for other_symbol, _, proof in resolved:
+        method = json.loads(proof).get("method", "activity_fills")
+        print(f"STOCK INTENT RECONCILED | symbol={other_symbol} method={method}",flush=True)
+    if evidence is not None:
+        print(f"STOCK INTENT RECONCILED | symbol={symbol} method={json.loads(evidence).get('method','activity_fills')}",flush=True)
     return client_id
 
 
@@ -276,7 +419,7 @@ def reconcile_stock_intents(connect, broker, account):
                 intent = _intent(conn, symbol)
             if (intent and intent[0] == str(account.id)
                     and _flat_and_clear(broker, symbol, account.id)
-                    and _resolved_buy(broker, symbol, intent)
+                    and _flat_resolution(connect, broker, symbol, intent)
                     and _flat_and_clear(broker, symbol, account.id)):
                 results["resolvedFlat"] += 1
                 continue

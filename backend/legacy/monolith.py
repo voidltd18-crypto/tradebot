@@ -42,7 +42,7 @@ from backend.position_entry_score import init_entry_score_schema, record_entry_s
 from backend.stock_exit_reservation import emergency_latched, latch_emergency, recover_exits, reserve_exit, abort_unsubmitted_exit
 from backend.stock_exit_reservation import set_stock_trial_paused, stock_trial_paused, stock_trial_progress
 from backend.stock_ownership import (
-    init_stock_ownership, reserve_stock_purchase, verified_stock_holding, verified_stock_quantity,
+    init_stock_ownership, reserve_stock_purchase, verified_stock_holding, verified_stock_quantity, abort_unsubmitted_purchase,
 )
 from backend.stock_broker_state import (
     BrokerStateUnverified, fresh_stock_quote, open_stock_orders,
@@ -2482,19 +2482,25 @@ def market_buy_notional(symbol: str, notional_amount: float, reason="AUTO BUY", 
         check_capacity=check_entry_capacity,
         allow_verified_holdings=pool is not None,
     )
-    order = MarketOrderRequest(
-        symbol=symbol, notional=round(notional_amount, 2), side=OrderSide.BUY,
-        time_in_force=TimeInForce.DAY, client_order_id=client_order_id,
-    )
-    checked_quote = get_quote(symbol, require_fresh=True)
-    if dynamic_entry:
-        if symbol not in v20_entry_symbols() or globals().get("SMART_PORTFOLIO") != pool:
-            raise ValueError("BUY BLOCKED | V20 admission changed before submission")
-        verify_discovery_quote(checked_quote)
-    if pool is not None and globals().get("SMART_PORTFOLIO") != pool:
-        raise ValueError("BUY BLOCKED | allocation settings changed before submission")
-    if not bot_enabled or emergency_stop or emergency_latched(db_connect):
-        raise RuntimeError("BUY BLOCKED | trading paused or emergency stop active")
+    try:
+        order = MarketOrderRequest(
+            symbol=symbol, notional=round(notional_amount, 2), side=OrderSide.BUY,
+            time_in_force=TimeInForce.DAY, client_order_id=client_order_id,
+        )
+        checked_quote = get_quote(symbol, require_fresh=True)
+        if dynamic_entry:
+            if symbol not in v20_entry_symbols() or globals().get("SMART_PORTFOLIO") != pool:
+                raise ValueError("BUY BLOCKED | V20 admission changed before submission")
+            verify_discovery_quote(checked_quote)
+        if pool is not None and globals().get("SMART_PORTFOLIO") != pool:
+            raise ValueError("BUY BLOCKED | allocation settings changed before submission")
+        if not bot_enabled or emergency_stop or emergency_latched(db_connect):
+            raise RuntimeError("BUY BLOCKED | trading paused or emergency stop active")
+    except Exception:
+        # Only this pre-POST scope can prove the reservation was never sent.
+        # A lost or ambiguous submission response must keep the reservation.
+        abort_unsubmitted_purchase(db_connect, client_order_id)
+        raise
     trading_client.submit_order(order)
     # Presentation-only; a logging failure cannot turn an acknowledged order into a failed buy.
     if entry_score is not None and entry_confidence is not None:
