@@ -22,8 +22,9 @@ def test_live_stock_scan_filters_slash_symbols_but_retains_broad_universe():
     body = ast.get_source_segment(SOURCE, loop)
     assert "TECH_GIANT_STOCK_ALLOWED" in body
     assert "scan_order = sorted(" in body
-    assert "discovery_scan = v20_entry_symbols()" in body
-    assert "scan_order = list(discovery_scan)" in body
+    assert "entry_batch = v22_current_entry_batch()" in body
+    assert "scan_order = list(entry_batch[1]) if entry_batch is not None else []" in body
+    assert "money_mode_buy(scans, manual=False, entry_batch=entry_batch)" in body
     assert "for symbol in scan_order:" in body
     assert "if source != \"HELD\" and sym not in TECH_GIANT_STOCK_ALLOWED:" in SOURCE
     assert "scan = compute_scan(symbol)" in body
