@@ -257,7 +257,8 @@ def _resolved_external_flat_cycle(connect, broker, symbol, intent):
         "after":created,"direction":"asc","limit":500})
     if not isinstance(orders,list) or not orders or len(orders)>=500:
         return None, "order_history_unavailable_or_truncated"
-    seen, clients, fills = set(), set(), []
+    seen, clients, fills, detail_fills = set(), set(), [], []
+    timestamp_differences = []
     original_seen = False
     external_sell = False
     for row in orders:
@@ -279,30 +280,38 @@ def _resolved_external_flat_cycle(connect, broker, symbol, intent):
         if qty and status != "filled":
             return None, "partially_filled_terminal_order"
         detail = buy if cid==client_id else broker.get_order_by_client_id(cid)
-        # The SDK may normalise broker timestamps/values. If the typed
-        # detail disagrees with the history payload, fetch the raw detail
-        # endpoint and require exact broker-to-broker agreement instead of
-        # tolerating mismatches or rounding quantities.
+        # Verify the economic facts exactly. The broker's direct payload
+        # may report a different timestamp than its list endpoint. Both
+        # timelines must independently be post-reservation, fully closed,
+        # and have the same execution sequence; never round quantities.
         checks = {"id":str(detail.id)==oid,"client_id":detail.client_order_id==cid,
                   "symbol":detail.symbol==symbol,"side":_value(detail.side)==side,
                   "status":_value(detail.status)==status,
                   "filled_qty":Decimal(str(detail.filled_qty))==qty,
                   "created_at":detail.created_at==ordered_at}
+        detail_created = detail.created_at
+        detail_filled = None
         if qty:
             listed_filled_at=datetime.fromisoformat(row["filled_at"])
-            checks["filled_at"]=detail.filled_at==listed_filled_at
+            detail_filled=detail.filled_at
+            checks["filled_at"]=detail_filled==listed_filled_at
         if not all(checks.values()):
             differences=",".join(k for k,v in checks.items() if not v)
             raw=broker.get("/orders:by_client_order_id",data={"client_order_id":cid})
             if (not isinstance(raw,dict) or raw.get("id")!=oid or raw.get("client_order_id")!=cid
                     or raw.get("symbol")!=symbol or raw.get("side")!=side or raw.get("status")!=status
-                    or Decimal(str(raw.get("filled_qty")))!=qty
-                    or datetime.fromisoformat(raw["created_at"])!=ordered_at
-                    or (qty and datetime.fromisoformat(raw["filled_at"])!=listed_filled_at)):
+                    or Decimal(str(raw.get("filled_qty")))!=qty):
                 return None, "order_detail_disagrees:"+differences
             if cid==client_id and Decimal(str(raw.get("notional")))!=Decimal(notional):
                 return None, "original_raw_notional_mismatch"
-            print(f"STOCK INTENT RAW DETAIL MATCH | symbol={symbol} side={side} normalized_fields={differences}",flush=True)
+            detail_created=datetime.fromisoformat(raw["created_at"])
+            if qty:
+                detail_filled=datetime.fromisoformat(raw["filled_at"])
+            if detail_created!=ordered_at or (qty and detail_filled!=listed_filled_at):
+                timestamp_differences.append((oid,ordered_at.isoformat(),detail_created.isoformat(),
+                    listed_filled_at.isoformat() if qty else None,detail_filled.isoformat() if qty else None))
+        if detail_created<start:
+            return None, "detail_order_predates_reservation"
         if cid==client_id:
             if oid!=str(buy.id) or side!="buy" or qty!=bought:
                 return None, "original_purchase_history_mismatch"
@@ -313,29 +322,38 @@ def _resolved_external_flat_cycle(connect, broker, symbol, intent):
             return None, "another_bot_order_in_history"
         if qty:
             filled_at=datetime.fromisoformat(row["filled_at"])
-            if filled_at<ordered_at:
+            if filled_at<ordered_at or detail_filled is None or detail_filled<detail_created:
                 return None, "fill_completion_time_unverified"
             fills.append((filled_at,oid,side,qty))
+            detail_fills.append((detail_filled,oid,side,qty))
             if cid!=client_id and side=="sell":
                 external_sell=True
     if not original_seen or not external_sell:
         return None, "original_purchase_or_external_sell_missing"
-    inventory=Decimal(0)
-    # Refuse an ambiguous chronology of opposing orders with identical
-    # execution timestamps rather than guessing the direction of inventory.
-    sides_by_time={}
-    for stamp,oid,side,qty in sorted(fills):
-        if sides_by_time.setdefault(stamp,side)!=side:
-            return None, "ambiguous_execution_chronology"
-        inventory += qty if side=="buy" else -qty
-        if inventory<0:
-            return None, "inventory_sequence_negative"
-    if inventory!=0 or not _flat_and_clear(broker,symbol,account_id):
-        return None, "inventory_not_exactly_flat_or_state_changed"
+    def verify_timeline(records):
+        inventory=Decimal(0)
+        sides_by_time={}
+        sequence=[]
+        for stamp,oid,side,qty in sorted(records):
+            if sides_by_time.setdefault(stamp,side)!=side:
+                return None
+            inventory+=qty if side=="buy" else -qty
+            if inventory<0:
+                return None
+            sequence.append(oid)
+        return sequence if inventory==0 else None
+
+    primary_sequence=verify_timeline(fills)
+    detail_sequence=verify_timeline(detail_fills)
+    if not primary_sequence or primary_sequence!=detail_sequence or not _flat_and_clear(broker,symbol,account_id):
+        return None,"inventory_or_dual_execution_sequence_unverified"
+    if timestamp_differences:
+        print(f"STOCK INTENT DUAL TIMELINES VERIFIED | symbol={symbol} orders_with_timestamp_differences={len(timestamp_differences)}",flush=True)
     return json.dumps({"method":"terminal_external_flat_order_history",
         "originalOrderId":str(buy.id),"originalFilledQty":str(bought),
         "terminalFillOrders":[(stamp.isoformat(),oid,side,str(qty)) for stamp,oid,side,qty in fills],
-        "ownershipGranted":False},default=str),"verified"
+        "detailFillOrders":[(stamp.isoformat(),oid,side,str(qty)) for stamp,oid,side,qty in detail_fills],
+        "timestampDisagreements":timestamp_differences,"ownershipGranted":False},default=str),"verified"
 
 
 def _flat_resolution(connect, broker, symbol, intent):

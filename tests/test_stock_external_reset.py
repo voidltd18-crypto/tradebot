@@ -115,6 +115,34 @@ class ExternalResetTests(unittest.TestCase):
         self.details["external-buy"].filled_qty="2.807507122"
         self.assert_blocked()
 
+    def test_dual_broker_timestamps_differ_but_both_sequences_exactly_close(self):
+        detail=self.details["external-buy"]
+        detail.created_at+=timedelta(milliseconds=10)
+        detail.filled_at+=timedelta(milliseconds=10)
+        self.raw_details["external-buy"]=dict(self.history[1],
+            created_at=detail.created_at.isoformat(),filled_at=detail.filled_at.isoformat())
+        self.assertTrue(self.reserve())
+        with closing(self.connect()) as conn:
+            evidence=json.loads(conn.execute("SELECT evidence FROM stock_ownership_resolutions WHERE client_order_id=?",(self.original,)).fetchone()[0])
+            self.assertEqual(len(evidence["timestampDisagreements"]),1)
+            self.assertFalse(evidence["ownershipGranted"])
+
+    def test_dual_timeline_must_not_reorder_execution(self):
+        detail=self.details["external-buy"]
+        detail.created_at+=timedelta(seconds=20)
+        detail.filled_at+=timedelta(seconds=20)
+        self.raw_details["external-buy"]=dict(self.history[1],
+            created_at=detail.created_at.isoformat(),filled_at=detail.filled_at.isoformat())
+        self.assert_blocked()
+
+    def test_dual_detail_must_be_after_reservation(self):
+        detail=self.details["external-buy"]
+        detail.created_at-=timedelta(days=1)
+        detail.filled_at-=timedelta(days=1)
+        self.raw_details["external-buy"]=dict(self.history[1],
+            created_at=detail.created_at.isoformat(),filled_at=detail.filled_at.isoformat())
+        self.assert_blocked()
+
     def test_wrong_account(self):
         self.account.id="wrong"
         self.assert_blocked()
