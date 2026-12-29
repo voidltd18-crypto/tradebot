@@ -56,6 +56,40 @@ class RadarTests(unittest.TestCase):
         r=MarketRadar('','',False,fetch,lambda:NOW);r.run_once();result=r.snapshot()
         self.assertEqual(result['snapshotCount'],1);self.assertEqual(result['lastCompletedSweepSnapshots'],1)
         self.assertEqual(result['rows'][0]['symbol'],'MP');self.assertEqual(len(result['errors']),2)
+    def test_live_shortlist_filters_before_top_ten_and_samples_core_without_priority(self):
+        funds = ['AA'+chr(65+i) for i in range(12)]
+        stock_assets = [dict(asset(s),fractionable=True,name=s+' ETF') for s in funds]
+        stock_assets += [dict(asset('MP'),fractionable=True),dict(asset('AMD'),fractionable=True),
+                         dict(asset('FANG'),fractionable=False),dict(asset('MSFT'),fractionable=True)]
+        # All scores tie; the ETFs sort first and fill the advisory top ten.
+        def fetch(url,params):
+            if url.endswith('/clock'): return {'is_open':True}
+            if url.endswith('/assets'): return stock_assets
+            if url.endswith('/movers'): return {'last_updated':NOW.isoformat(),'gainers':[]}
+            if url.endswith('/most-actives'): return {'last_updated':NOW.isoformat(),'most_actives':[]}
+            if url.endswith('/snapshots'): return {s:snap() for s in params['symbols'].split(',')}
+            if url.endswith('/news'): return {'news':[]}
+            raise AssertionError(url)
+        r=MarketRadar('','',False,fetch,lambda:NOW,entry_scope=lambda:({'AMD'},{'MSFT'}))
+        r.run_once(); result=r.snapshot()
+        self.assertEqual(len(result['rows']),10)
+        self.assertTrue(all(row['symbol'] in funds for row in result['rows']))
+        self.assertEqual([row['symbol'] for row in result['entryRows']],['AMD','MP'])
+        self.assertTrue(result['entryCoverageVerified'])
+        self.assertIn('configured-core',result['entryRows'][0]['sources'])
+    def test_incomplete_market_snapshot_does_not_fall_back_to_core(self):
+        def fetch(url,params):
+            if url.endswith('/clock'): return {'is_open':True}
+            if url.endswith('/assets'): return [dict(asset('MP'),fractionable=True),dict(asset('AMD'),fractionable=True)]
+            if url.endswith('/movers'): return {'last_updated':NOW.isoformat(),'gainers':[]}
+            if url.endswith('/most-actives'): return {'last_updated':NOW.isoformat(),'most_actives':[]}
+            if url.endswith('/snapshots'): return {'AMD':snap()}
+            if url.endswith('/news'): return {'news':[]}
+            raise AssertionError(url)
+        r=MarketRadar('','',False,fetch,lambda:NOW,entry_scope=lambda:({'AMD'},set()))
+        r.run_once(); result=r.snapshot()
+        self.assertFalse(result['entryCoverageVerified'])
+        self.assertEqual(result['entryRows'],[])
     def test_closed_market_and_expiration(self):
         r=MarketRadar('','',False,lambda u,p:{'is_open':False},lambda:NOW);r.run_once()
         self.assertEqual(r.snapshot()['status'],'market_closed')
