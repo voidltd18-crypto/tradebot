@@ -23,8 +23,9 @@ export function PositionsPage({ positions, portfolioView, rate, positionGlowStyl
             <p>Qty {positionQuantity(position)} · Buy price {showUsd(position.entry)} · Current {showUsd(position.price)}</p>
             <p>Value <b>{liveMoney(position.marketValue)}</b> / {showUsd(position.marketValue)}</p>
             {exit && <><p>Automatic sell target <b style={{color:"#fde047"}}>{showUsd(exit.targetPrice)}</b></p>
-              <p>Still needs to rise <b>{showUsd(exit.priceRemaining)}{exit.percentRemaining != null ? " ("+pct(exit.percentRemaining)+")" : ""}</b></p>
-              <p>Est. profit at target <b>{liveMoney(exit.estimatedNetPnlAtTarget)}</b></p></>}
+              <p>Price gap to target <b>{showUsd(exit.priceRemaining)}{exit.percentRemaining != null ? " ("+pct(exit.percentRemaining)+")" : ""}</b></p>
+              <p>Est. profit at target <b>{liveMoney(exit.estimatedNetPnlAtTarget)}</b></p>
+              {exit.health && <><p>Stock health <b>{exit.health.state}</b></p><p className="muted">{exit.health.reason}</p></>}</>}
           </div>
           <div className="position-side"><b className={tone(position.pnl)}>Price P&L {liveMoney(position.pnl)} / {showUsd(position.pnl)} / {position.pnlPct == null ? "—" : pct(position.pnlPct)}</b>
             <b>{exit?.state ?? "Exit details unavailable"}</b>

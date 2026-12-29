@@ -17,3 +17,7 @@ test('recorded price history must match live cost basis',()=>{
  assert.equal(matchingReplayBasis(position,{entryPrice:288}),false);
  assert.equal(matchingReplayBasis(position,{}),false);
 });
+test('explicit active health policy preserves authoritative profit target and health diagnostics',()=>{
+ const v=stockExitView({...position,exitDisplay:{...position.exitDisplay,policy:"PROFIT_OR_HEALTH_EXIT",health:{state:"WEAKENING"}}});
+ assert.equal(v.targetPrice,295.68);assert.equal(v.health.state,"WEAKENING");
+});

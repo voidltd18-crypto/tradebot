@@ -264,6 +264,8 @@ def live_dashboard_snapshot(request: Request):
         snapshot = _legacy._dashboard_pool_cash_snapshot
         score_cache = dict(_legacy._dashboard_entry_scores)
         exit_cache = dict(_legacy._dashboard_exit_evidence)
+        health_cache = dict(_legacy._stock_health_cache)
+        health_settings = dict(_legacy.STOCK_HEALTH_EXIT_SETTINGS)
         market = _legacy._dashboard_market_snapshot
         execution_enabled = bool(_legacy.LIVE_STOCK_TRIAL and _legacy.bot_enabled and not _legacy.emergency_stop)
         enabled = _legacy.SMART_PORTFOLIO is not None
@@ -271,6 +273,7 @@ def live_dashboard_snapshot(request: Request):
     from time import monotonic
     snapshot = with_entry_scores(snapshot, score_cache, monotonic())
     from backend.stock_exit_display import with_stock_exit_displays
-    snapshot = with_stock_exit_displays(snapshot, exit_cache, market=market, execution_enabled=execution_enabled)
+    snapshot = with_stock_exit_displays(snapshot, exit_cache, market=market, execution_enabled=execution_enabled,
+        health_cache=health_cache, health_settings=health_settings if enabled and _legacy.LIVE_STOCK_TRIAL else None)
     return JSONResponse({"enabled": enabled, "snapshot": snapshot if enabled else None},
                         headers={"Cache-Control": "no-store"})

@@ -7,6 +7,7 @@ No order, broker, database or research calls.
 from datetime import datetime, timezone
 from math import isfinite
 from backend.stock_sell_preview import stock_sell_preview
+from backend.stock_health_exit import loss_exit_signal, HEALTH_BAR_MAX_AGE
 
 DISPLAY_MAX_AGE_SECONDS = 75
 
@@ -29,7 +30,7 @@ def _fresh(timestamp, now):
         return False
 
 
-def stock_exit_display(position, evidence, *, market, execution_enabled, now=None):
+def stock_exit_display(position, evidence, *, market, execution_enabled, now=None, health=None, health_settings=None):
     """Never attach a previous holding's exit state to a different holding."""
     now = now or datetime.now(timezone.utc)
     if position.get("assetClass") != "us_equity":
@@ -77,8 +78,31 @@ def stock_exit_display(position, evidence, *, market, execution_enabled, now=Non
     else:
         state, reason = "TARGET REACHED — CHECKS REQUIRED", "Current bid meets the target; TradeBot must still verify the position, session, open orders and sellable quantity before submitting a limit sell."
 
+    settings = health_settings or {}
+    health_enabled = settings.get("enabled") is True
+    health_view = None
+    if health_enabled:
+        current_health = health or {}
+        try:
+            stamp = datetime.fromisoformat(str(current_health.get("barAt")).replace("Z", "+00:00"))
+            fresh = stamp.tzinfo is not None and 0 <= (now-stamp).total_seconds() <= HEALTH_BAR_MAX_AGE
+        except (TypeError, ValueError, OverflowError):
+            fresh = False
+        if not fresh:
+            current_health = {"state":"WAITING FOR HEALTH DATA","reason":"Waiting for complete recent stock and SPY bars.","signals":[]}
+        health_view = {"state":current_health["state"],"reason":current_health.get("reason"),
+                       "signals":current_health.get("signals", []), "barAt":current_health.get("barAt"),
+                       "emergencyPct":settings.get("emergencyPct")}
+        if execution_enabled and owned is True and market_open is True and bid is not None:
+            signal = loss_exit_signal(symbol=position.get("symbol"), entry=entry,
+                quote={"bid":bid,"ask":evidence.get("ask"),"timestamp":bid_at}, health=current_health,
+                emergency_pct=settings.get("emergencyPct"), now=now)
+            if signal["eligible"]:
+                state = "HEALTH EXIT — CHECKS REQUIRED"
+                reason = "A protective exit signal is present. TradeBot still checks the broker holding, purchase time, current quote and session before a limit sale; not a confirmed fill."
     return {
-        "policy": "PROFIT_ONLY", "state": state, "reason": reason,
+        "policy": "PROFIT_OR_HEALTH_EXIT" if health_enabled else "PROFIT_ONLY", "state": state, "reason": reason,
+        "health":health_view,
         "targetPrice": target, "netTargetPct": preview["profitTargetPct"],
         "estimatedCostPct": cost_pct, "currentBid": bid,
         "bidAt": bid_at if bid is not None else None,
@@ -90,7 +114,7 @@ def stock_exit_display(position, evidence, *, market, execution_enabled, now=Non
     }
 
 
-def with_stock_exit_displays(snapshot, cache, *, market, execution_enabled, now=None):
+def with_stock_exit_displays(snapshot, cache, *, market, execution_enabled, now=None, health_cache=None, health_settings=None):
     if not snapshot or not snapshot.get("ok") or not isinstance(snapshot.get("positionDetails"), list):
         return snapshot
     rows = []
@@ -99,7 +123,8 @@ def with_stock_exit_displays(snapshot, cache, *, market, execution_enabled, now=
         if row.get("assetClass") == "us_equity":
             try:
                 row["exitDisplay"] = stock_exit_display(row, cache.get(row.get("symbol")),
-                    market=market, execution_enabled=execution_enabled, now=now)
+                    market=market, execution_enabled=execution_enabled, now=now,
+                    health=(health_cache or {}).get(row.get("symbol")), health_settings=health_settings)
             except (ArithmeticError, ValueError, TypeError, KeyError):
                 # Exit diagnostics are optional, never fail the balance response.
                 row["exitDisplay"] = None

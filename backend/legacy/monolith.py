@@ -32,8 +32,14 @@ from backend.smart_portfolio import (
 )
 from backend.stock_broker_state import STOCK_QUOTE_MAX_AGE_SECONDS
 from backend.stock_sell_preview import stock_sell_preview
+from backend.stock_health_exit import (
+    health_exit_settings, technical_health, loss_exit_signal, loss_limit_price,
+    after_verified_buy, HEALTH_EXIT_REASON, EMERGENCY_EXIT_REASON,
+)
+STOCK_HEALTH_EXIT_MODE = os.getenv("TRADEBOT_STOCK_HEALTH_EXIT_MODE", "disabled")
+STOCK_HEALTH_EXIT_SETTINGS = health_exit_settings(STOCK_HEALTH_EXIT_MODE)
 from backend.position_entry_score import init_entry_score_schema, record_entry_score, read_verified_entry_score
-from backend.stock_exit_reservation import emergency_latched, latch_emergency, recover_exits, reserve_exit
+from backend.stock_exit_reservation import emergency_latched, latch_emergency, recover_exits, reserve_exit, abort_unsubmitted_exit
 from backend.stock_exit_reservation import set_stock_trial_paused, stock_trial_paused, stock_trial_progress
 from backend.stock_ownership import (
     init_stock_ownership, reserve_stock_purchase, verified_stock_holding, verified_stock_quantity,
@@ -598,6 +604,7 @@ _dashboard_market_snapshot = None
 _dashboard_pool_cash_snapshot = None
 _dashboard_entry_scores = {}
 _dashboard_exit_evidence = {}
+_stock_health_cache = {}
 _pool_full_status_event = threading.Event()
 _pool_full_status_lock = threading.Lock()
 _pool_full_status_scans = []
@@ -1356,6 +1363,67 @@ def refresh_dashboard_pool_cash():
         time.sleep(delay)
 
 
+def refresh_stock_health_market_data():
+    """One bounded data-only batch per completed 5-minute window; no order calls."""
+    global _stock_health_cache
+    last_key, last_attempt = None, 0.0
+    while True:
+        try:
+            now = datetime.now(UTC)
+            with _STATUS_LOCK:
+                market = dict(_dashboard_market_snapshot or {})
+                snapshot = _dashboard_pool_cash_snapshot or {}
+                evidence = dict(_dashboard_exit_evidence)
+            stamp = datetime.fromisoformat(str(market.get("timestamp", "")))
+            check = datetime.fromisoformat(str(snapshot.get("checkedAt", "")))
+            if (market.get("alpacaOpen") is not True or not snapshot.get("ok")
+                    or not 0 <= (now - stamp).total_seconds() <= 30
+                    or not 0 <= (now - check).total_seconds() <= 75):
+                with _STATUS_LOCK:
+                    _stock_health_cache = {}
+                time.sleep(15)
+                continue
+            symbols = sorted({p["symbol"] for p in snapshot.get("positionDetails", [])
+                              if p.get("assetClass") == "us_equity"
+                              and (evidence.get(p["symbol"]) or {}).get("owned") is True
+                              and evidence[p["symbol"]].get("qty") == p.get("qty")
+                              and evidence[p["symbol"]].get("entry") == p.get("entry")})[:10]
+            if not symbols:
+                time.sleep(15)
+                continue
+            bucket = int((now - timedelta(seconds=15)).timestamp()) // 300
+            key = (tuple(symbols), bucket)
+            if key == last_key or time.monotonic() - last_attempt < 55:
+                time.sleep(15)
+                continue
+            last_attempt = time.monotonic()
+            request = StockBarsRequest(symbol_or_symbols=sorted(set(symbols + ["SPY"])),
+                timeframe=TimeFrame.Minute, start=now-timedelta(minutes=45),
+                end=now, feed=DataFeed.IEX)
+            response = data_client.get_stock_bars(request)
+            rows = getattr(response, "data", {}) or {}
+            assessed = datetime.now(UTC)
+            found = {symbol: technical_health(list(rows.get(symbol, [])),
+                         list(rows.get("SPY", [])), assessed) for symbol in symbols}
+            with _STATUS_LOCK:
+                _stock_health_cache = found
+            if all(h.get("barAt") for h in found.values()):
+                last_key = key
+            print("STOCK HEALTH ASSESSMENT | " + " ".join(
+                f"{symbol}={result['state']}" for symbol, result in found.items()), flush=True)
+        except Exception as exc:
+            with _STATUS_LOCK:
+                _stock_health_cache = {}
+            print(f"STOCK HEALTH DATA WAIT | {type(exc).__name__}", flush=True)
+            last_attempt = time.monotonic()
+        time.sleep(15)
+
+
+def current_stock_health(symbol):
+    with _STATUS_LOCK:
+        return dict(_stock_health_cache.get(symbol) or {})
+
+
 def get_quote(symbol: str, *, require_fresh: bool = False):
     req = StockLatestQuoteRequest(symbol_or_symbols=symbol, feed=DataFeed.IEX)
     quote = (fresh_stock_quote(data_client, req, symbol) if require_fresh
@@ -1491,6 +1559,7 @@ def get_all_positions():
                     evidence = {
                         "qty": qty, "entry": entry, "owned": owned_quantity is not None,
                         "checkedAt": datetime.now(UTC).isoformat(),
+                        "ask": quote.get("ask"),
                         "bid": quote.get("bid") if (portfolio_quote_is_current(quote.get("timestamp"))
                                    and 0 < quote.get("bid", 0) <= quote.get("ask", 0)) else None,
                         "quoteTimestamp": quote.get("timestamp"),
@@ -2512,7 +2581,12 @@ def market_sell_qty(symbol: str, qty: float, entry: float = 0.0, price: float = 
             raise RuntimeError("TradeBot is read-only. Broker orders are disabled.")
         if not bot_enabled or emergency_stop:
             return {"ok": False, "message": "Automated sell blocked: paused or emergency stop active"}
-        owned_quantity = verified_stock_quantity(db_connect, trading_client, symbol)
+        health_exit = isinstance(reason, str) and reason in (globals().get("HEALTH_EXIT_REASON"), globals().get("EMERGENCY_EXIT_REASON"))
+        if health_exit and (not STOCK_HEALTH_EXIT_SETTINGS["enabled"] or not LIVE_STOCK_TRIAL
+                            or globals().get("SMART_PORTFOLIO") is None):
+            return {"ok": False, "message": "Health exit is not enabled"}
+        holding = verified_stock_holding(db_connect, trading_client, symbol) if health_exit else None
+        owned_quantity = (holding[0] if holding else None) if health_exit else verified_stock_quantity(db_connect, trading_client, symbol)
         if owned_quantity is None or not 0 < Decimal(str(qty)) <= owned_quantity:
             return {"ok": False, "message": "Automated sell blocked: bot ownership unverified"}
         try:
@@ -2525,11 +2599,35 @@ def market_sell_qty(symbol: str, qty: float, entry: float = 0.0, price: float = 
             basis = Decimal(str(position.avg_entry_price))
             if not basis.is_finite() or basis <= 0:
                 return {"ok": False, "message": "Automated sell blocked: invalid broker cost basis"}
-            minimum = basis * (Decimal("1.02") + ROUND_TRIP_COST_ALLOWANCE)
-            tick = Decimal("0.01") if minimum >= 1 else Decimal("0.0001")
-            limit_price = minimum.quantize(tick, rounding=ROUND_CEILING)
-            if Decimal(str(get_quote(symbol, require_fresh=True)["bid"])) < limit_price:
-                return {"ok": False, "message": "Automated sell blocked: bid below after-cost profit floor"}
+            if health_exit:
+                if trading_client.get_clock().is_open is not True:
+                    return {"ok": False, "message": "Health exit blocked: regular market closed"}
+                health = current_stock_health(symbol)
+                signal = loss_exit_signal(symbol=symbol, entry=basis,
+                    quote=get_quote(symbol, require_fresh=True), health=health,
+                    emergency_pct=STOCK_HEALTH_EXIT_SETTINGS["emergencyPct"])
+                if not signal["eligible"]:
+                    return {"ok": False, "message": signal["reason"]}
+                # Both confirming candles must be after the actual broker fill.
+                if signal["reason"] == HEALTH_EXIT_REASON:
+                    buy_order = trading_client.get_order_by_client_id(holding[1])
+                    if (getattr(buy_order, "client_order_id", None) != holding[1]
+                            or not after_verified_buy(health, getattr(buy_order, "filled_at", None))):
+                        return {"ok": False, "message": "Health exit blocked: post-fill evidence incomplete"}
+                if Decimal(str(qty)) != owned_quantity:
+                    return {"ok": False, "message": "Health exit requires the entire verified holding"}
+                reason = signal["reason"]
+                limit_price = loss_limit_price(signal["bid"])
+                if limit_price is None:
+                    return {"ok": False, "message": "Health exit blocked: invalid limit"}
+                print(f"STOCK HEALTH SELL AUTHORIZED | symbol={symbol} reason={reason} "
+                      f"limit={limit_price} signals={health.get('signals', [])}", flush=True)
+            else:
+                minimum = basis * (Decimal("1.02") + ROUND_TRIP_COST_ALLOWANCE)
+                tick = Decimal("0.01") if minimum >= 1 else Decimal("0.0001")
+                limit_price = minimum.quantize(tick, rounding=ROUND_CEILING)
+                if Decimal(str(get_quote(symbol, require_fresh=True)["bid"])) < limit_price:
+                    return {"ok": False, "message": "Automated sell blocked: bid below after-cost profit floor"}
         except BrokerStateUnverified as exc:
             return {"ok": False, "message": str(exc)}
     # Defense in depth: no legacy automated crypto sells, even from a path
@@ -2553,6 +2651,27 @@ def market_sell_qty(symbol: str, qty: float, entry: float = 0.0, price: float = 
         return {"ok": False, "message": "Rounded sell quantity is zero"}
 
     client_id = reserve_exit(db_connect, trading_client, symbol, rounded_qty, reason) if automated else None
+    if automated and health_exit:
+        # Reservation and broker reads can take time. Recheck against a current
+        # quote immediately before the first POST; release only an intent that
+        # this caller positively knows was NEVER sent.
+        try:
+            if not bot_enabled or emergency_stop or emergency_latched(db_connect) or trading_client.get_clock().is_open is not True:
+                raise ValueError("Trading paused or regular market closed")
+            health = current_stock_health(symbol)
+            signal = loss_exit_signal(symbol=symbol, entry=basis,
+                quote=get_quote(symbol, require_fresh=True), health=health,
+                emergency_pct=STOCK_HEALTH_EXIT_SETTINGS["emergencyPct"])
+            if not signal["eligible"] or signal["reason"] != reason:
+                raise ValueError("Health decision changed before submission")
+            if reason == HEALTH_EXIT_REASON and not after_verified_buy(health, getattr(buy_order, "filled_at", None)):
+                raise ValueError("Post-fill confirmation changed")
+            limit_price = loss_limit_price(signal["bid"])
+            if limit_price is None:
+                raise ValueError("Invalid current limit")
+        except Exception as exc:
+            abort_unsubmitted_exit(db_connect, client_id)
+            return {"ok": False, "message": f"Health exit recheck blocked: {type(exc).__name__}"}
     submitted_order = None
 
     def submit(q):
@@ -5354,6 +5473,7 @@ def _v17_peak_exhaustion_decision(p: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def manage_money_mode_positions():
+    health_candidates = []
     for p in get_all_positions():
         symbol = p["symbol"]
 
@@ -5393,6 +5513,8 @@ def manage_money_mode_positions():
             if not (p.get("sellPreview") or {}).get("verifiedBotQuantity"):
                 continue
             if Decimal(str(price)) < Decimal(str(entry)) * (Decimal("1.02") + ROUND_TRIP_COST_ALLOWANCE):
+                if globals().get("STOCK_HEALTH_EXIT_SETTINGS", {}).get("enabled") and price < entry:
+                    health_candidates.append(p)
                 continue
             try:
                 if trading_client.get_clock().is_open is True and not pdt_aware_should_avoid_sell(symbol, "SMART PORTFOLIO PROFIT TARGET", p["pnlPct"]):
@@ -5563,6 +5685,29 @@ def manage_money_mode_positions():
                 except Exception as e:
                     print(f"SELL ERROR {symbol}: {e}")
                 continue
+
+    # Profit exits always run first. Health orders share the same durable order
+    # gateway and never execute on a dashboard cache or a reason label alone.
+    for p in health_candidates:
+        symbol = p["symbol"]
+        try:
+            health = current_stock_health(symbol)
+            emergency_pct = STOCK_HEALTH_EXIT_SETTINGS["emergencyPct"]
+            if not health.get("confirmed") and emergency_pct is None:
+                continue
+            signal = loss_exit_signal(symbol=symbol, entry=p["entry"],
+                quote=get_quote(symbol, require_fresh=True), health=health,
+                emergency_pct=emergency_pct)
+            if not signal["eligible"]:
+                continue
+            if pdt_aware_should_avoid_sell(symbol, signal["reason"], p["pnlPct"]):
+                continue
+            result = market_sell_qty(symbol, p["qty"], entry=p["entry"], price=p["price"], reason=signal["reason"])
+            if not result or not result.get("ok"):
+                print(f"STOCK HEALTH EXIT CHECK BLOCKED | symbol={symbol} "
+                      f"reason={(result or {}).get('message', 'unavailable')}", flush=True)
+        except Exception as exc:
+            print(f"STOCK HEALTH EXIT ERROR | symbol={symbol} {type(exc).__name__}", flush=True)
 
 
 def _v16_clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
@@ -12266,6 +12411,9 @@ def startup_event():
             threading.Thread(target=refresh_dashboard_pool_cash, daemon=True, name="dashboard-pool-cash").start()
             threading.Thread(target=refresh_pool_dashboard_status, daemon=True, name="dashboard-pool-status").start()
             threading.Thread(target=pool_gate_evidence_worker, daemon=True, name="pool-evidence").start()
+            if LIVE_STOCK_TRIAL and STOCK_HEALTH_EXIT_SETTINGS["enabled"]:
+                threading.Thread(target=refresh_stock_health_market_data, daemon=True, name="stock-health-data").start()
+                print(f"STOCK HEALTH EXIT CONFIG | mode={STOCK_HEALTH_EXIT_MODE} active=True", flush=True)
         threading.Thread(target=run_bot_loop, daemon=True).start()
     if TRADE_REPLAY_ENABLED and not trade_replay_thread_started:
         trade_replay_thread_started = True

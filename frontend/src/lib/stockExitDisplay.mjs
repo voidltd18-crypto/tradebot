@@ -5,7 +5,7 @@ export const positiveValue = (value) => finiteValue(value) !== null && value > 0
 
 export function stockExitView(position) {
   const e = position?.exitDisplay;
-  if (position?.assetClass !== "us_equity" || e?.policy !== "PROFIT_ONLY") return null;
+  if (position?.assetClass !== "us_equity" || !["PROFIT_ONLY","PROFIT_OR_HEALTH_EXIT"].includes(e?.policy)) return null;
   const target = positiveValue(e.targetPrice);
   return {...e, targetPrice:target,
     currentBid:positiveValue(e.currentBid),

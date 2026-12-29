@@ -116,7 +116,8 @@ export function TradeReplayModal({ target, authToken, onClose, livePosition, hol
             <div><span>Latest buyer bid</span><b>{money(exit.currentBid)}</b><small>{exit.bidAt ? "Quote "+ukTime(exit.bidAt)+" UK" : "Waiting for fresh bid"}</small></div>
             <div><span>Est. profit at target</span><b className="profit">{signedMoney(exit.estimatedNetPnlAtTarget,rate)}</b><small>{netTarget === null ? "" : netTarget+"% net target; costs estimated"}</small></div>
           </div>
-          <p className="trade-exit-note">A sell may be submitted when the buyer bid reaches the target and the broker checks pass. A price crossing is not a confirmed sale. No automatic stop-loss or trailing exit is used for this stock policy.</p>
+          {exit?.health && <div className="trade-exit-detail-grid"><div style={{gridColumn:"1/-1"}}><span>Stock health · automatic protective exit</span><b>{exit.health.state}</b><small>{exit.health.reason}</small><small>{exit.health.emergencyPct == null ? "No separate fixed stop. Loss-taking requires confirmed deterioration and live checks." : "Emergency loss trigger: "+exit.health.emergencyPct+"%. Execution price is not guaranteed."}</small></div></div>}
+          <p className="trade-exit-note">A sell may be submitted when the buyer bid reaches the target and broker checks pass. A price crossing is not a confirmed sale. {exit?.health ? "Confirmed technical deterioration can also trigger a loss-taking limit sale." : "No automatic stop-loss or trailing exit is used for this stock policy."}</p>
         </>}
       </div>}
 

@@ -92,6 +92,13 @@ def reserve_exit(connect, broker, symbol, qty, reason):
     return client_id
 
 
+def abort_unsubmitted_exit(connect, client_id):
+    """Call only before the very first POST; never after an ambiguous response."""
+    with closing(connect()) as conn, conn:
+        return conn.execute("""UPDATE stock_exit_intents SET terminal_status='not_submitted',filled='0'
+            WHERE client_id=? AND terminal_status IS NULL AND broker_id IS NULL""", (client_id,)).rowcount == 1
+
+
 def recover_exits(connect, broker, register):
     from backend.stock_ownership import _fill_activities, _position_quantity, _value
     with closing(connect()) as conn:

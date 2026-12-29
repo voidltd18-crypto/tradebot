@@ -10,7 +10,8 @@ def stock_sell_preview(*, quantity, entry, mark, stop, emergency_stop,
                        trail_active, trail_floor, owned_quantity=None,
                        execution_enabled=False, bid=None):
     # Keep legacy stop/trail arguments for callers, but they cannot authorize
-    # a stock exit: market_sell_qty always requires the after-cost profit floor.
+    # a stock exit: the ordinary profit path requires the after-cost floor.
+    # Separately enabled health exits require fresh, independently verified evidence.
     result = {
         "action": "HOLD",
         "reason": "Bot ownership unverified. Automatic selling is blocked.",

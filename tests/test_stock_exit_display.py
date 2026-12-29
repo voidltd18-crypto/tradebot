@@ -56,3 +56,19 @@ class StockExitDisplayTests(TestCase):
         self.assertEqual(result["positionDetails"][0]["exitDisplay"]["targetPrice"],295.68)
         self.assertNotIn("exitDisplay",snapshot["positionDetails"][0])
         self.assertNotIn("exitDisplay",result["positionDetails"][1])
+
+    def test_enabled_health_policy_shows_explicit_pending_checks(self):
+        evidence={**self.evidence,"bid":279.9,"ask":280.0}
+        health={"confirmed":True,"state":"DETERIORATION CONFIRMED","reason":"Multiple signals",
+                "signals":["trend","relative weakness","volume"],"barAt":self.now.isoformat(),
+                "firstCheckAt":(self.now-timedelta(minutes=5)).isoformat(),"support":285,"close":280}
+        result=stock_exit_display(self.position,evidence,market=self.market,execution_enabled=True,
+                                  health=health,health_settings={"enabled":True,"emergencyPct":None},now=self.now)
+        self.assertEqual(result["policy"],"PROFIT_OR_HEALTH_EXIT")
+        self.assertEqual(result["state"],"HEALTH EXIT — CHECKS REQUIRED")
+        self.assertEqual(result["health"]["state"],"DETERIORATION CONFIRMED")
+        stale=stock_exit_display(self.position,evidence,market=self.market,execution_enabled=True,
+            health={**health,"barAt":(self.now-timedelta(minutes=12)).isoformat()},
+            health_settings={"enabled":True,"emergencyPct":None},now=self.now)
+        self.assertEqual(stale["health"]["state"],"WAITING FOR HEALTH DATA")
+        self.assertNotEqual(stale["state"],"HEALTH EXIT — CHECKS REQUIRED")

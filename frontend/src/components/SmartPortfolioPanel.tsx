@@ -47,7 +47,7 @@ export function SmartPortfolioPanel({ data, plan, connected, authToken }: {
   const save = async () => {
     if (!enabled || !dirty || saving) return;
     const confirmation = adaptive
-      ? `Set the maximum exposure per new real-money stock to ${equityCap}% of total account equity, including estimated costs? TradeBot will calculate smaller amounts automatically using qualified scanner evidence and protected cash. This replaces the old fixed cash target. Existing holdings will not be rebalanced. A profit-only exit does not limit downside.`
+      ? `Set the maximum exposure per new real-money stock to ${equityCap}% of total account equity, including estimated costs? TradeBot will calculate smaller amounts automatically using qualified scanner evidence and protected cash. This replaces the old fixed cash target. Existing holdings will not be rebalanced. Exit rules do not guarantee a maximum loss.`
       : `Apply a ${weight}% free-cash target per new stock to real-money TradeBot execution? Actual orders remain within the ${settings.equityCapPct}% equity ceiling. Existing positions will not be rebalanced; this applies to future eligible orders only.`;
     if (!window.confirm(confirmation)) return;
     setSaving(true); setMessage(""); setError("");
